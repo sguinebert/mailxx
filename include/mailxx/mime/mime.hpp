@@ -1111,6 +1111,12 @@ inline result_void mime::format_to(detail::output_sink& sink, bool dot_escape) c
     if (attachment_source_)
     {
         const auto& src = *attachment_source_;
+        if (sink.defer_attachment(src, encoding_ == content_transfer_encoding_t::BASE_64,
+                static_cast<std::size_t>(line_policy_)))
+        {
+            sink.write(codec::END_OF_LINE);
+            return ok();
+        }
         const auto append_base64_newline = [this, &sink](auto&& updater) {
             base64_stream_encoder enc(static_cast<std::size_t>(line_policy_), codec::END_OF_LINE);
             updater(enc);

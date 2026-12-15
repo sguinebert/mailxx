@@ -16,7 +16,7 @@ copy at https://opensource.org/licenses/MIT.
 */
 
 
-#include <fstream>
+#include <sstream>
 #include <iostream>
 #include <string>
 #include <boost/asio.hpp>
@@ -36,8 +36,37 @@ using mailxx::string_t;
 using mailxx::pop3::client;
 using std::cout;
 using std::endl;
-using std::ofstream;
 using std::string;
+
+// RETR has already decoded these parts into memory. Choose the output paths
+// locally and refuse to replace existing files.
+static mailxx::asio::awaitable<mailxx::result<string_t>> save_part(
+    const message& parsed, std::size_t index, const char* path)
+{
+#if defined(MAILXX_HAS_ASIO_FILE)
+    namespace asio = mailxx::asio;
+    string_t name;
+    std::ostringstream bytes;
+    MAILXX_CO_TRY_VOID(parsed.attachment(index, bytes, name));
+    asio::stream_file output(co_await asio::this_coro::executor);
+    // Asio exposes only synchronous open. The metadata executor performs
+    // that one operation. All payload writes run via the file's executor.
+    static asio::thread_pool metadata(1);
+    auto opened = co_await asio::co_spawn(metadata, [&]() -> asio::awaitable<asio::error_code> {
+        asio::error_code ec;
+        output.open(path, asio::stream_file::write_only | asio::stream_file::create | asio::stream_file::exclusive, ec);
+        co_return ec;
+    }, asio::use_awaitable);
+    if (opened)
+        co_return mailxx::fail<string_t>(mailxx::errc::file_io_failed, "Cannot create file.", path, opened);
+    auto [ec, count] = co_await asio::async_write(output, asio::buffer(bytes.view()), asio::use_nothrow_awaitable);
+    if (ec)
+        co_return mailxx::fail<string_t>(mailxx::errc::file_io_failed, "Cannot save attachment.", path, ec);
+    co_return name;
+#else
+    co_return mailxx::fail<string_t>(mailxx::errc::file_io_unavailable, "Asio file support is unavailable.");
+#endif
+}
 
 
 int main()
@@ -87,24 +116,20 @@ int main()
                 print_error(parse_res.error());
                 co_return;
             }
-            ofstream ofs1("alepho.png", std::ios::binary);
-            string_t att1;
-            auto att1_res = msg.attachment(1, ofs1, att1);
+            auto att1_res = co_await save_part(msg, 1, "alepho.png");
             if (!att1_res)
             {
                 print_error(att1_res.error());
                 co_return;
             }
-            ofstream ofs2("infiniti.png", std::ios::binary);
-            string_t att2;
-            auto att2_res = msg.attachment(2, ofs2, att2);
+            auto att2_res = co_await save_part(msg, 2, "infiniti.png");
             if (!att2_res)
             {
                 print_error(att2_res.error());
                 co_return;
             }
             cout << "Received message with subject `" << msg.subject() << "` and attached files `" <<
-                att1 << "` and `" << att2 << "` saved as `alepho.png` and `infiniti.png`." << endl;
+                *att1_res << "` and `" << *att2_res << "` saved as `alepho.png` and `infiniti.png`." << endl;
 
             if (auto quit_res = co_await conn.quit(); !quit_res)
             {

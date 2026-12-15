@@ -4,18 +4,14 @@ function(add_mailxx_example SOURCE_FILE)
     add_executable(${file_name} ${SOURCE_FILE})
     target_link_libraries(${file_name} PUBLIC mailxx ${CMAKE_THREAD_LIBS_INIT})
     if(MINGW)
-        target_compile_options(${file_name} PRIVATE $<$<CONFIG:Debug>:-g0>)
+        # Keep coroutine-heavy examples within the MinGW COFF string table.
+        target_compile_options(${file_name} PRIVATE -g0 -Os)
     endif()
     install(TARGETS ${file_name} DESTINATION "${SHARE_INSTALL_DIR}/${PROJECT_NAME}/examples")
 endfunction(add_mailxx_example)
 
 # find all the example files.
 file(GLOB example_files ${CMAKE_CURRENT_SOURCE_DIR}/*.cpp)
-
-# MinGW COFF toolchain hits section/string table limits for IMAP examples.
-if(MINGW)
-    list(FILTER example_files EXCLUDE REGEX "imap_.*\\.cpp$")
-endif()
 
 # loop through each file and add the example
 foreach(file_name ${example_files})

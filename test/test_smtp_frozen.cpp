@@ -206,12 +206,11 @@ BOOST_AUTO_TEST_CASE(send_frozen_preserves_bytes_and_queues)
     BOOST_CHECK(received.find("----=_Boundary.1\r\n") != std::string::npos);
 }
 
-BOOST_AUTO_TEST_CASE(rejected_and_unknown_do_not_open_a_second_data)
+BOOST_AUTO_TEST_CASE(rejection_and_positive_replies_without_queue_id_allow_more_data)
 {
     asio::io_context server_ctx;
     tcp::acceptor acc(server_ctx, tcp::endpoint(tcp::v4(), 0));
     const unsigned short port = acc.local_endpoint().port();
-    bool saw_second_data = false;
 
     std::thread server([&] {
         tcp::socket sock(server_ctx);
@@ -238,16 +237,10 @@ BOOST_AUTO_TEST_CASE(rejected_and_unknown_do_not_open_a_second_data)
         };
 
         exchange("550 5.7.1 rejected\r\n");
+        exchange("250 OK\r\n");
         exchange("250 2.0.0 Ok: queued as AB-12\r\n");
         BOOST_CHECK_EQUAL(read_line(sock), "RSET");
         asio::write(sock, asio::buffer(std::string("250 OK\r\n")));
-
-        std::array<char, 64> extra{};
-        sock.async_read_some(asio::buffer(extra), [&](const asio::error_code& ec, std::size_t n) {
-            if (!ec && n > 0)
-                saw_second_data = true;
-        });
-        server_ctx.run_for(std::chrono::milliseconds(500));
     });
 
     asio::io_context client_ctx;
@@ -266,23 +259,24 @@ BOOST_AUTO_TEST_CASE(rejected_and_unknown_do_not_open_a_second_data)
             auto rejected = co_await cli.send_frozen(bytes_of(mime), mime.size(), env);
             BOOST_CHECK(rejected.state == submission_state::rejected);
             BOOST_CHECK(!rejected);
+            BOOST_CHECK(rejected.error && rejected.error->code == mailxx::errc::smtp_data_rejected);
             BOOST_CHECK_EQUAL(rejected.server.status, 550);
 
-            auto unknown = co_await cli.send_frozen(bytes_of(mime), mime.size(), env);
-            BOOST_CHECK(unknown.state == submission_state::unknown);
-            BOOST_CHECK(!unknown);
+            for (int i = 0; i < 2; ++i)
+            {
+                auto accepted = co_await cli.send_frozen(bytes_of(mime), mime.size(), env);
+                BOOST_CHECK(accepted.state == submission_state::accepted);
+                BOOST_CHECK(accepted);
+                BOOST_CHECK(accepted.queue_id.empty());
+                BOOST_CHECK(!accepted.error);
+            }
 
             auto rset = co_await cli.rset();
             BOOST_REQUIRE(rset);
-            auto again = co_await cli.send_frozen(bytes_of(mime), mime.size(), env);
-            BOOST_CHECK(again.state == submission_state::not_submitted);
-            auto send_again = co_await cli.send(mailxx::message{}, env);
-            BOOST_CHECK(!send_again);
         }, asio::use_future);
     client_ctx.run();
     fut.get();
     server.join();
-    BOOST_CHECK(!saw_second_data);
 }
 
 BOOST_AUTO_TEST_CASE(missing_reply_after_the_dot_is_unknown)
@@ -327,6 +321,7 @@ BOOST_AUTO_TEST_CASE(missing_reply_after_the_dot_is_unknown)
             const std::string mime = "Subject: x\r\n\r\nHi\r\n";
             auto sent = co_await cli.send_frozen(bytes_of(mime), mime.size(), env);
             BOOST_CHECK(sent.state == submission_state::unknown);
+            BOOST_CHECK(sent.error && sent.error->code == mailxx::errc::smtp_submission_unknown);
             BOOST_CHECK(!sent);
             auto again = co_await cli.send_frozen(bytes_of(mime), mime.size(), env);
             BOOST_CHECK(again.state == submission_state::not_submitted);

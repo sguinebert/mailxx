@@ -12,10 +12,10 @@
 #include <type_traits>
 #include <mailxx/detail/asio_decl.hpp>
 #if defined(__has_include)
-#if __has_include(<asio/ssl/host_name_verification.hpp>)
+#if defined(MAILXX_USE_STANDALONE_ASIO) && __has_include(<asio/ssl/host_name_verification.hpp>)
 #include <asio/ssl/host_name_verification.hpp>
 #define MAILXX_HAS_SSL_HOST_NAME_VERIFICATION 1
-#elif __has_include(<boost/asio/ssl/host_name_verification.hpp>)
+#elif !defined(MAILXX_USE_STANDALONE_ASIO) && __has_include(<boost/asio/ssl/host_name_verification.hpp>)
 #include <boost/asio/ssl/host_name_verification.hpp>
 #define MAILXX_HAS_SSL_HOST_NAME_VERIFICATION 1
 #endif
@@ -382,7 +382,7 @@ public:
             }
         }
 
-        auto [ec] = co_await tls_stream.async_handshake(ssl::stream_base::client, use_nothrow_awaitable);
+        auto [ec] = co_await tls_stream.async_handshake(ssl::stream_base::client, asio::use_nothrow_awaitable);
         if (ec)
         {
             co_return mailxx::fail<void>(errc::tls_handshake_failed,

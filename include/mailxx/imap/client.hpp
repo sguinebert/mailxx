@@ -24,10 +24,6 @@ copy at https://opensource.org/licenses/MIT.
 #include <unordered_set>
 #include <utility>
 #include <array>
-#include <mutex>
-#include <queue>
-#include <thread>
-#include <condition_variable>
 
 #include <mailxx/detail/asio_decl.hpp>
 #include <mailxx/detail/asio_error.hpp>
@@ -41,13 +37,19 @@ copy at https://opensource.org/licenses/MIT.
 #include <mailxx/detail/sasl.hpp>
 #include <mailxx/detail/sanitize.hpp>
 #include <mailxx/detail/secure_clear.hpp>
-#include <mailxx/detail/output_sink.hpp>
+#include <mailxx/detail/message_stream.hpp>
 #include <mailxx/oauth2/token_source.hpp>
 #include <mailxx/imap/error_mapping.hpp>
+#include <mailxx/imap/fetch_tree.hpp>
+#include <mailxx/imap/folder_status.hpp>
+#include <mailxx/imap/mailbox_name.hpp>
+#include <mailxx/imap/sync_parse.hpp>
+#include <mailxx/imap/synchronize.hpp>
 #include <mailxx/imap/types.hpp>
 #include <mailxx/mime/message.hpp>
 #include <mailxx/net/dialog.hpp>
 #include <mailxx/net/loopback.hpp>
+#include <mailxx/net/connect.hpp>
 #include <mailxx/net/tls_mode.hpp>
 #include <mailxx/net/upgradable_stream.hpp>
 
@@ -204,6 +206,8 @@ public:
         return dialog_->stream().peer_certificate_sha256();
     }
 
+    // LOGIN and AUTHENTICATE do not keep the secret after they return.
+    // Reconnection has to receive the credentials again. The pool still calls this.
     void clear_secrets() {}
 
     awaitable<result_void> connect(const std::string& host, unsigned short port)
@@ -307,19 +311,15 @@ public:
     {
         mailxx::detail::async_mutex::scoped_lock guard;
         MAILXX_CO_TRY_ASSIGN(guard, co_await mutex_.lock());
-        std::string payload;
-        auto fmt_res = msg.format(payload);
-        if (!fmt_res)
-            co_return mailxx::fail<response>(std::move(fmt_res).error());
-        co_return co_await append_raw_impl(mailbox, payload, flags, date_time);
+        mailxx::detail::message_stream stream;
+        MAILXX_TRY_CO_AWAIT(stream.prepare(msg));
+        co_return co_await append_literal_impl(mailbox, {}, flags, date_time, &stream);
     }
 
     awaitable<result<response>> append_streaming(std::string_view mailbox, const mailxx::message& msg,
         std::string_view flags = {}, std::string_view date_time = {})
     {
-        mailxx::detail::async_mutex::scoped_lock guard;
-        MAILXX_CO_TRY_ASSIGN(guard, co_await mutex_.lock());
-        co_return co_await append_streaming_impl(mailbox, msg, flags, date_time);
+        co_return co_await append(mailbox, msg, flags, date_time);
     }
 
     awaitable<result<response>> append_raw(std::string_view mailbox, std::string_view data,
@@ -327,7 +327,7 @@ public:
     {
         mailxx::detail::async_mutex::scoped_lock guard;
         MAILXX_CO_TRY_ASSIGN(guard, co_await mutex_.lock());
-        co_return co_await append_raw_impl(mailbox, data, flags, date_time);
+        co_return co_await append_literal_impl(mailbox, data, flags, date_time, nullptr);
     }
 
     awaitable<result<std::pair<response, std::vector<mailbox_folder>>>> list(
@@ -339,9 +339,9 @@ public:
         MAILXX_CO_TRY_VOID(mailxx::detail::ensure_no_crlf_or_nul(pattern, "pattern"));
 
         std::string ref;
-        MAILXX_CO_TRY_ASSIGN(ref, mailxx::imap::to_mailbox(reference));
+        MAILXX_CO_TRY_ASSIGN(ref, quoted_mailbox(reference));
         std::string pat;
-        MAILXX_CO_TRY_ASSIGN(pat, mailxx::imap::to_mailbox(pattern));
+        MAILXX_CO_TRY_ASSIGN(pat, quoted_mailbox(pattern));
 
         std::string cmd;
         mailxx::detail::append_sv(cmd, "LIST");
@@ -357,8 +357,12 @@ public:
         for (const auto& line : resp.untagged_lines)
         {
             mailbox_folder folder;
-            if (parse_list_line(line, folder))
-                folders.push_back(std::move(folder));
+            if (!parse_list_line(line, folder))
+                continue;
+            std::string decoded;
+            MAILXX_CO_TRY_ASSIGN(decoded, decode_mailbox_name(folder.name, name_encoding()));
+            folder.name = std::move(decoded);
+            folders.push_back(std::move(folder));
         }
 
         co_return mailxx::ok(std::make_pair(std::move(resp), std::move(folders)));
@@ -368,10 +372,8 @@ public:
     {
         mailxx::detail::async_mutex::scoped_lock guard;
         MAILXX_CO_TRY_ASSIGN(guard, co_await mutex_.lock());
-        MAILXX_CO_TRY_VOID(mailxx::detail::ensure_no_crlf_or_nul(mailbox, "mailbox"));
-
         std::string box;
-        MAILXX_CO_TRY_ASSIGN(box, mailxx::imap::to_mailbox(mailbox));
+        MAILXX_CO_TRY_ASSIGN(box, quoted_mailbox(mailbox));
         std::string cmd;
         mailxx::detail::append_sv(cmd, "SELECT");
         mailxx::detail::append_space(cmd);
@@ -382,6 +384,7 @@ public:
         mailbox_stat stat;
         for (const auto& line : resp.untagged_lines)
             parse_mailbox_stat(line, stat);
+        note_vanished(resp, stat);
         stat.highest_modseq = highest_modseq_;
         co_return mailxx::ok(std::make_pair(std::move(resp), stat));
     }
@@ -397,9 +400,8 @@ public:
                 mailxx::errc::imap_invalid_state,
                 "QRESYNC is not enabled.");
         }
-        MAILXX_CO_TRY_VOID(mailxx::detail::ensure_no_crlf_or_nul(mailbox, "mailbox"));
         std::string box;
-        MAILXX_CO_TRY_ASSIGN(box, mailxx::imap::to_mailbox(mailbox));
+        MAILXX_CO_TRY_ASSIGN(box, quoted_mailbox(mailbox));
         std::string cmd;
         mailxx::detail::append_sv(cmd, "SELECT");
         mailxx::detail::append_space(cmd);
@@ -414,6 +416,7 @@ public:
         mailbox_stat stat;
         for (const auto& line : resp.untagged_lines)
             parse_mailbox_stat(line, stat);
+        note_vanished(resp, stat);
         stat.highest_modseq = highest_modseq_;
         co_return mailxx::ok(std::make_pair(std::move(resp), stat));
     }
@@ -422,10 +425,8 @@ public:
     {
         mailxx::detail::async_mutex::scoped_lock guard;
         MAILXX_CO_TRY_ASSIGN(guard, co_await mutex_.lock());
-        MAILXX_CO_TRY_VOID(mailxx::detail::ensure_no_crlf_or_nul(mailbox, "mailbox"));
-
         std::string box;
-        MAILXX_CO_TRY_ASSIGN(box, mailxx::imap::to_mailbox(mailbox));
+        MAILXX_CO_TRY_ASSIGN(box, quoted_mailbox(mailbox));
         std::string cmd;
         mailxx::detail::append_sv(cmd, "EXAMINE");
         mailxx::detail::append_space(cmd);
@@ -436,7 +437,57 @@ public:
         mailbox_stat stat;
         for (const auto& line : resp.untagged_lines)
             parse_mailbox_stat(line, stat);
+        note_vanished(resp, stat);
+        stat.highest_modseq = highest_modseq_;
         co_return mailxx::ok(std::make_pair(std::move(resp), stat));
+    }
+
+    /// Read-only metadata sync. Keep the old checkpoint until all changes
+    /// have been applied. No message bodies are fetched or marked as seen.
+    awaitable<result<mailbox_changes>> synchronize(std::string mailbox, mailbox_checkpoint previous = {})
+    {
+        mailxx::detail::async_mutex::scoped_lock guard;
+        MAILXX_CO_TRY_ASSIGN(guard, co_await mutex_.lock());
+        std::string box;
+        MAILXX_CO_TRY_ASSIGN(box, quoted_mailbox(mailbox));
+        const auto limit = options_.max_search_results;
+        const bool resume = qresync_enabled_ && previous.uid_validity && previous.highest_modseq.value_or(0) &&
+            previous.flags_by_uid.size() <= limit && detail::same_mailbox(mailbox, previous.mailbox);
+        std::string cmd = "EXAMINE " + box;
+        if (resume)
+            cmd += " (QRESYNC (" + std::to_string(previous.uid_validity) + " " +
+                std::to_string(*previous.highest_modseq) + "))";
+        response selected;
+        MAILXX_CO_TRY_ASSIGN(selected, co_await command_impl(cmd, limit));
+        std::optional<std::uint32_t> count;
+        for (const auto& line : selected.untagged_lines)
+        {
+            std::uint32_t value = 0;
+            if (parse_exists(line, value))
+                count = value;
+        }
+        if (selected.st != status::ok || !uid_validity_.value_or(0) || !count)
+            co_return fail<mailbox_changes>(errc::imap_parse_error, "Missing mailbox UIDVALIDITY or EXISTS.");
+        if (*count > limit)
+            co_return fail<mailbox_changes>(errc::imap_parse_error, "Mailbox exceeds max_search_results.");
+
+        mailbox_checkpoint current{std::move(mailbox), *uid_validity_, highest_modseq_, {}};
+        if (resume && previous.uid_validity == current.uid_validity &&
+            current.highest_modseq >= previous.highest_modseq)
+        {
+            current.flags_by_uid = previous.flags_by_uid;
+            if (detail::apply_updates(current, selected, *count, true, limit))
+                co_return ok(detail::compare_checkpoints(previous, std::move(current), true));
+            current.flags_by_uid.clear();
+        }
+        if (*count)
+        {
+            response fetched;
+            MAILXX_CO_TRY_ASSIGN(fetched, co_await command_impl("UID FETCH 1:* (UID FLAGS)", limit));
+            if (!detail::apply_updates(current, fetched, *count, false, limit))
+                co_return fail<mailbox_changes>(errc::imap_parse_error, "Incomplete or inconsistent UID and flag snapshot.");
+        }
+        co_return ok(detail::compare_checkpoints(previous, std::move(current), false));
     }
 
     awaitable<result<std::pair<response, std::vector<std::uint32_t>>>> search(
@@ -685,9 +736,8 @@ public:
                 mailxx::errc::imap_invalid_state,
                 "MOVE is not advertised.");
         }
-        MAILXX_CO_TRY_VOID(mailxx::detail::ensure_no_crlf_or_nul(mailbox, "mailbox"));
         std::string box;
-        MAILXX_CO_TRY_ASSIGN(box, mailxx::imap::to_mailbox(mailbox));
+        MAILXX_CO_TRY_ASSIGN(box, quoted_mailbox(mailbox));
         std::string cmd;
         mailxx::detail::append_sv(cmd, "UID MOVE");
         mailxx::detail::append_space(cmd);
@@ -914,6 +964,347 @@ public:
             resp);
     }
 
+    awaitable<result<response>> create_mailbox(std::string_view mailbox)
+    {
+        mailxx::detail::async_mutex::scoped_lock guard;
+        MAILXX_CO_TRY_ASSIGN(guard, co_await mutex_.lock());
+        co_return co_await mailbox_command("CREATE", mailbox);
+    }
+
+    awaitable<result<response>> delete_mailbox(std::string_view mailbox)
+    {
+        mailxx::detail::async_mutex::scoped_lock guard;
+        MAILXX_CO_TRY_ASSIGN(guard, co_await mutex_.lock());
+        co_return co_await mailbox_command("DELETE", mailbox);
+    }
+
+    awaitable<result<response>> rename_mailbox(std::string_view from, std::string_view to)
+    {
+        mailxx::detail::async_mutex::scoped_lock guard;
+        MAILXX_CO_TRY_ASSIGN(guard, co_await mutex_.lock());
+        MAILXX_CO_TRY_VOID(mailxx::detail::ensure_no_crlf_or_nul(from, "mailbox"));
+        MAILXX_CO_TRY_VOID(mailxx::detail::ensure_no_crlf_or_nul(to, "mailbox"));
+        std::string source;
+        std::string destination;
+        MAILXX_CO_TRY_ASSIGN(source, quoted_mailbox(from));
+        MAILXX_CO_TRY_ASSIGN(destination, quoted_mailbox(to));
+        std::string cmd;
+        mailxx::detail::append_sv(cmd, "RENAME");
+        mailxx::detail::append_space(cmd);
+        mailxx::detail::append_sv(cmd, source);
+        mailxx::detail::append_space(cmd);
+        mailxx::detail::append_sv(cmd, destination);
+        co_return co_await command_impl(cmd);
+    }
+
+    awaitable<result<response>> expunge()
+    {
+        mailxx::detail::async_mutex::scoped_lock guard;
+        MAILXX_CO_TRY_ASSIGN(guard, co_await mutex_.lock());
+        co_return co_await command_impl("EXPUNGE");
+    }
+
+    awaitable<result<response>> uid_copy(std::uint32_t uid, std::string_view mailbox)
+    {
+        mailxx::detail::async_mutex::scoped_lock guard;
+        MAILXX_CO_TRY_ASSIGN(guard, co_await mutex_.lock());
+        std::string cmd;
+        mailxx::detail::append_sv(cmd, "UID COPY");
+        mailxx::detail::append_space(cmd);
+        mailxx::detail::append_uint(cmd, uid);
+        mailxx::detail::append_space(cmd);
+        std::string box;
+        MAILXX_CO_TRY_ASSIGN(box, quoted_mailbox(mailbox));
+        mailxx::detail::append_sv(cmd, box);
+        co_return co_await command_impl(cmd);
+    }
+
+    awaitable<result<std::pair<response, namespaces>>> list_namespaces()
+    {
+        mailxx::detail::async_mutex::scoped_lock guard;
+        MAILXX_CO_TRY_ASSIGN(guard, co_await mutex_.lock());
+        if (!has_capability("NAMESPACE"))
+        {
+            co_return mailxx::fail<std::pair<response, namespaces>>(
+                mailxx::errc::imap_invalid_state,
+                "NAMESPACE is not advertised.");
+        }
+        response resp;
+        MAILXX_CO_TRY_ASSIGN(resp, co_await command_impl("NAMESPACE"));
+        namespaces parsed;
+        bool saw = false;
+        for (const auto& line : resp.untagged_lines)
+        {
+            if (!detail::untagged_tail(line, "NAMESPACE"))
+                continue;
+            auto one = parse_namespace(line);
+            if (!one)
+            {
+                co_return mailxx::fail<std::pair<response, namespaces>>(
+                    mailxx::errc::imap_parse_error,
+                    "IMAP NAMESPACE response is not readable.");
+            }
+            parsed = std::move(*one);
+            saw = true;
+        }
+        if (!saw)
+            parsed = namespaces{};
+        co_return mailxx::ok(std::make_pair(std::move(resp), std::move(parsed)));
+    }
+
+    awaitable<result<std::pair<response, std::vector<quota>>>> get_quota_root(std::string_view mailbox)
+    {
+        mailxx::detail::async_mutex::scoped_lock guard;
+        MAILXX_CO_TRY_ASSIGN(guard, co_await mutex_.lock());
+        if (!has_capability("QUOTA"))
+        {
+            co_return mailxx::fail<std::pair<response, std::vector<quota>>>(
+                mailxx::errc::imap_invalid_state,
+                "QUOTA is not advertised.");
+        }
+        response resp;
+        MAILXX_CO_TRY_ASSIGN(resp, co_await mailbox_command("GETQUOTAROOT", mailbox));
+        std::vector<quota> quotas;
+        for (const auto& line : resp.untagged_lines)
+        {
+            if (!detail::untagged_tail(line, "QUOTA"))
+                continue;
+            auto parsed = parse_quota(line);
+            if (!parsed)
+            {
+                co_return mailxx::fail<std::pair<response, std::vector<quota>>>(
+                    mailxx::errc::imap_parse_error,
+                    "IMAP QUOTA response is not readable.");
+            }
+            quotas.push_back(std::move(*parsed));
+        }
+        co_return mailxx::ok(std::make_pair(std::move(resp), std::move(quotas)));
+    }
+
+    awaitable<result<std::pair<response, std::vector<std::uint32_t>>>> uid_sort(
+        std::string_view criteria, std::string_view charset, std::string_view search)
+    {
+        mailxx::detail::async_mutex::scoped_lock guard;
+        MAILXX_CO_TRY_ASSIGN(guard, co_await mutex_.lock());
+        if (!has_capability("SORT"))
+        {
+            co_return mailxx::fail<std::pair<response, std::vector<std::uint32_t>>>(
+                mailxx::errc::imap_invalid_state,
+                "SORT is not advertised.");
+        }
+        MAILXX_CO_TRY_VOID(mailxx::detail::ensure_no_crlf_or_nul(criteria, "criteria"));
+        MAILXX_CO_TRY_VOID(mailxx::detail::ensure_no_crlf_or_nul(charset, "charset"));
+        MAILXX_CO_TRY_VOID(mailxx::detail::ensure_no_crlf_or_nul(search, "search"));
+        if (criteria.size() < 2 || criteria.front() != '(' || criteria.back() != ')')
+        {
+            co_return mailxx::fail<std::pair<response, std::vector<std::uint32_t>>>(
+                mailxx::errc::imap_parse_error,
+                "SORT criteria must be a parenthesized list.");
+        }
+        if (!is_imap_atom(charset) || search.empty())
+        {
+            co_return mailxx::fail<std::pair<response, std::vector<std::uint32_t>>>(
+                mailxx::errc::imap_parse_error,
+                "SORT charset must be an atom and the search key must be present.");
+        }
+        std::string cmd;
+        mailxx::detail::append_sv(cmd, "UID SORT");
+        mailxx::detail::append_space(cmd);
+        mailxx::detail::append_sv(cmd, criteria);
+        mailxx::detail::append_space(cmd);
+        mailxx::detail::append_sv(cmd, charset);
+        mailxx::detail::append_space(cmd);
+        mailxx::detail::append_sv(cmd, search);
+        response resp;
+        MAILXX_CO_TRY_ASSIGN(resp, co_await command_impl(cmd));
+        std::vector<std::uint32_t> ids;
+        for (const auto& line : resp.untagged_lines)
+        {
+            auto parsed = parse_sort_ids(line);
+            if (!parsed.empty())
+                ids.insert(ids.end(), parsed.begin(), parsed.end());
+        }
+        co_return mailxx::ok(std::make_pair(std::move(resp), std::move(ids)));
+    }
+
+    awaitable<result<std::pair<response, std::vector<thread_node>>>> uid_thread(
+        std::string_view algorithm, std::string_view charset, std::string_view search)
+    {
+        mailxx::detail::async_mutex::scoped_lock guard;
+        MAILXX_CO_TRY_ASSIGN(guard, co_await mutex_.lock());
+        MAILXX_CO_TRY_VOID(mailxx::detail::ensure_no_crlf_or_nul(algorithm, "algorithm"));
+        MAILXX_CO_TRY_VOID(mailxx::detail::ensure_no_crlf_or_nul(charset, "charset"));
+        MAILXX_CO_TRY_VOID(mailxx::detail::ensure_no_crlf_or_nul(search, "search"));
+        if (!is_imap_atom(algorithm) || !is_imap_atom(charset) || search.empty())
+        {
+            co_return mailxx::fail<std::pair<response, std::vector<thread_node>>>(
+                mailxx::errc::imap_parse_error,
+                "THREAD algorithm and charset must be atoms.");
+        }
+        const std::string capability_name = std::string("THREAD=") + to_upper_ascii(algorithm);
+        if (!has_capability(capability_name))
+        {
+            co_return mailxx::fail<std::pair<response, std::vector<thread_node>>>(
+                mailxx::errc::imap_invalid_state,
+                "THREAD algorithm is not advertised.");
+        }
+        std::string cmd;
+        mailxx::detail::append_sv(cmd, "UID THREAD");
+        mailxx::detail::append_space(cmd);
+        mailxx::detail::append_sv(cmd, algorithm);
+        mailxx::detail::append_space(cmd);
+        mailxx::detail::append_sv(cmd, charset);
+        mailxx::detail::append_space(cmd);
+        mailxx::detail::append_sv(cmd, search);
+        response resp;
+        MAILXX_CO_TRY_ASSIGN(resp, co_await command_impl(cmd));
+        std::vector<thread_node> threads;
+        for (const auto& line : resp.untagged_lines)
+        {
+            if (!detail::untagged_tail(line, "THREAD"))
+                continue;
+            auto parsed = parse_thread(line);
+            if (!parsed)
+            {
+                co_return mailxx::fail<std::pair<response, std::vector<thread_node>>>(
+                    mailxx::errc::imap_parse_error,
+                    "IMAP THREAD response is not readable.");
+            }
+            threads.insert(threads.end(), std::make_move_iterator(parsed->begin()), std::make_move_iterator(parsed->end()));
+        }
+        co_return mailxx::ok(std::make_pair(std::move(resp), std::move(threads)));
+    }
+
+    awaitable<result<envelope>> uid_fetch_envelope(std::uint32_t uid)
+    {
+        mailxx::detail::async_mutex::scoped_lock guard;
+        MAILXX_CO_TRY_ASSIGN(guard, co_await mutex_.lock());
+        response resp;
+        MAILXX_CO_TRY_ASSIGN(resp, co_await uid_fetch_items(uid, "ENVELOPE"));
+        auto parsed = parse_envelope(join_fetch_text(resp), resp.literals);
+        if (!parsed)
+            co_return mailxx::fail<envelope>(mailxx::errc::imap_parse_error, "IMAP ENVELOPE response is not readable.");
+        co_return mailxx::ok(std::move(*parsed));
+    }
+
+    awaitable<result<body_field>> uid_fetch_bodystructure(std::uint32_t uid)
+    {
+        mailxx::detail::async_mutex::scoped_lock guard;
+        MAILXX_CO_TRY_ASSIGN(guard, co_await mutex_.lock());
+        response resp;
+        MAILXX_CO_TRY_ASSIGN(resp, co_await uid_fetch_items(uid, "BODYSTRUCTURE"));
+        auto parsed = parse_bodystructure(join_fetch_text(resp), resp.literals);
+        if (!parsed)
+            co_return mailxx::fail<body_field>(mailxx::errc::imap_parse_error, "IMAP BODYSTRUCTURE response is not readable.");
+        co_return mailxx::ok(std::move(*parsed));
+    }
+
+    awaitable<result<std::pair<response, folder_status>>> status_mailbox(std::string_view mailbox)
+    {
+        mailxx::detail::async_mutex::scoped_lock guard;
+        MAILXX_CO_TRY_ASSIGN(guard, co_await mutex_.lock());
+        std::string box;
+        MAILXX_CO_TRY_ASSIGN(box, quoted_mailbox(mailbox));
+        std::string cmd;
+        mailxx::detail::append_sv(cmd, "STATUS");
+        mailxx::detail::append_space(cmd);
+        mailxx::detail::append_sv(cmd, box);
+        mailxx::detail::append_sv(cmd, " (MESSAGES RECENT UNSEEN UIDNEXT UIDVALIDITY");
+        if (condstore_enabled_ || has_capability("CONDSTORE"))
+            mailxx::detail::append_sv(cmd, " HIGHESTMODSEQ");
+        mailxx::detail::append_char(cmd, ')');
+        response resp;
+        MAILXX_CO_TRY_ASSIGN(resp, co_await command_impl(cmd));
+        folder_status status;
+        for (const auto& line : resp.untagged_lines)
+        {
+            if (auto parsed = parse_status(line))
+                status = std::move(*parsed);
+        }
+        co_return mailxx::ok(std::make_pair(std::move(resp), std::move(status)));
+    }
+
+    awaitable<result<response>> subscribe(std::string_view mailbox)
+    {
+        mailxx::detail::async_mutex::scoped_lock guard;
+        MAILXX_CO_TRY_ASSIGN(guard, co_await mutex_.lock());
+        co_return co_await mailbox_command("SUBSCRIBE", mailbox);
+    }
+
+    awaitable<result<response>> unsubscribe(std::string_view mailbox)
+    {
+        mailxx::detail::async_mutex::scoped_lock guard;
+        MAILXX_CO_TRY_ASSIGN(guard, co_await mutex_.lock());
+        co_return co_await mailbox_command("UNSUBSCRIBE", mailbox);
+    }
+
+    awaitable<result<std::pair<response, std::vector<mailbox_folder>>>> list_subscribed(
+        std::string_view reference, std::string_view pattern)
+    {
+        mailxx::detail::async_mutex::scoped_lock guard;
+        MAILXX_CO_TRY_ASSIGN(guard, co_await mutex_.lock());
+        co_return co_await list_mailboxes("LSUB", reference, pattern);
+    }
+
+    awaitable<result<response>> uid_expunge(std::uint32_t uid)
+    {
+        mailxx::detail::async_mutex::scoped_lock guard;
+        MAILXX_CO_TRY_ASSIGN(guard, co_await mutex_.lock());
+        if (!has_capability("UIDPLUS"))
+        {
+            co_return mailxx::fail<response>(
+                mailxx::errc::imap_invalid_state,
+                "UIDPLUS is not advertised.");
+        }
+        std::string cmd;
+        mailxx::detail::append_sv(cmd, "UID EXPUNGE");
+        mailxx::detail::append_space(cmd);
+        mailxx::detail::append_uint(cmd, uid);
+        co_return co_await command_impl(cmd);
+    }
+
+    awaitable<result<response>> unselect()
+    {
+        mailxx::detail::async_mutex::scoped_lock guard;
+        MAILXX_CO_TRY_ASSIGN(guard, co_await mutex_.lock());
+        if (!has_capability("UNSELECT"))
+        {
+            co_return mailxx::fail<response>(
+                mailxx::errc::imap_invalid_state,
+                "UNSELECT is not advertised.");
+        }
+        co_return co_await command_impl("UNSELECT");
+    }
+
+    awaitable<result<response>> uid_fetch_changedsince(std::uint32_t uid, std::string_view items, std::uint64_t modseq)
+    {
+        mailxx::detail::async_mutex::scoped_lock guard;
+        MAILXX_CO_TRY_ASSIGN(guard, co_await mutex_.lock());
+        if (!condstore_enabled_ && !has_capability("CONDSTORE"))
+        {
+            co_return mailxx::fail<response>(
+                mailxx::errc::imap_invalid_state,
+                "CONDSTORE is not advertised.");
+        }
+        MAILXX_CO_TRY_VOID(mailxx::detail::ensure_no_crlf_or_nul(items, "items"));
+        if (items.empty() || items.find('(') != std::string_view::npos)
+        {
+            co_return mailxx::fail<response>(
+                mailxx::errc::imap_parse_error,
+                "CHANGEDSINCE items must be a bare fetch list.");
+        }
+        std::string cmd;
+        mailxx::detail::append_sv(cmd, "UID FETCH");
+        mailxx::detail::append_space(cmd);
+        mailxx::detail::append_uint(cmd, uid);
+        mailxx::detail::append_sv(cmd, " (");
+        mailxx::detail::append_sv(cmd, items);
+        mailxx::detail::append_sv(cmd, ") (CHANGEDSINCE ");
+        mailxx::detail::append_uint(cmd, modseq);
+        mailxx::detail::append_char(cmd, ')');
+        co_return co_await command_impl(cmd);
+    }
+
 private:
     struct capabilities_cache
     {
@@ -1069,23 +1460,21 @@ private:
             co_return mailxx::fail<void>(mailxx::error_from_asio(resolve_ec, mailxx::net::io_stage::resolve));
 
         mailxx::net::upgradable_stream stream(executor_);
+        if (options_.timeout)
+            options_.timeouts.default_timeout = *options_.timeout;
         mailxx::asio::error_code connect_ec;
         if (options_.require_loopback)
         {
             const auto loopback = mailxx::net::loopback_endpoints(endpoints);
             if (loopback.empty())
                 co_return mailxx::fail<void>(mailxx::errc::net_connect_failed, "Loopback address required.", host);
-            auto [ec, endpoint] =
-                co_await async_connect(stream.lowest_layer(), loopback, mailxx::asio::use_nothrow_awaitable);
-            connect_ec = ec;
-            (void)endpoint;
+            connect_ec = co_await mailxx::net::connect_with_timeout(
+                stream.lowest_layer(), loopback, options_.timeouts.get_connect());
         }
         else
         {
-            auto [ec, endpoint] =
-                co_await async_connect(stream.lowest_layer(), endpoints, mailxx::asio::use_nothrow_awaitable);
-            connect_ec = ec;
-            (void)endpoint;
+            connect_ec = co_await mailxx::net::connect_with_timeout(
+                stream.lowest_layer(), endpoints, options_.timeouts.get_connect());
         }
         if (connect_ec)
             co_return mailxx::fail<void>(mailxx::error_from_asio(connect_ec, mailxx::net::io_stage::connect));
@@ -1114,14 +1503,16 @@ private:
             MAILXX_TRY_CO_AWAIT(start_tls_stream(stream, *tls_ctx, std::move(resolved_sni)));
         }
 
-        if (options_.timeout)
-            options_.timeouts.default_timeout = *options_.timeout;
         dialog_.emplace(std::move(stream), options_.max_line_length, options_.timeouts.get_greeting());
         configure_trace();
         tag_counter_ = 0;
         session_broken_ = false;
-        uid_validity_.reset();
+        reset_selection();
         literal_guard_.reset();
+        literal_plus_.reset();
+        condstore_enabled_ = false;
+        qresync_enabled_ = false;
+        utf8_accept_ = false;
         reset_capabilities();
 
         if (mode == mailxx::net::tls_mode::starttls && options_.auto_starttls)
@@ -1301,7 +1692,8 @@ private:
         co_return mailxx::ok();
     }
 
-    awaitable<result<response>> command_impl(std::string_view cmd)
+    awaitable<result<response>> command_impl(std::string_view cmd,
+        std::optional<std::size_t> sync_limit = std::nullopt)
     {
         if (session_broken_)
         {
@@ -1338,10 +1730,24 @@ private:
         std::string_view line_view(line);
         MAILXX_TRY_CO_AWAIT(dlg->write_line_view_r(line_view));
         response resp;
-        MAILXX_CO_TRY_ASSIGN(resp, co_await read_response_impl(*dlg, tag, cmd));
-        MAILXX_CO_TRY_VOID(note_uid_validity(resp));
-        note_modseq(resp);
-        co_return finalize_response(std::move(resp), cmd);
+        MAILXX_CO_TRY_ASSIGN(resp, co_await read_response_impl(*dlg, tag, cmd, sync_limit));
+        // SELECT/EXAMINE release the previous selection even if the new
+        // mailbox cannot be opened. Check response codes only on success.
+        const auto verb = split_token(ltrim(cmd)).first;
+        if (detail::iequals_ascii(verb, "SELECT") || detail::iequals_ascii(verb, "EXAMINE"))
+            reset_selection();
+        auto result = finalize_response(std::move(resp), cmd);
+        if (!result)
+            co_return result;
+        if (detail::iequals_ascii(verb, "CLOSE") || detail::iequals_ascii(verb, "UNSELECT") ||
+            detail::iequals_ascii(verb, "LOGOUT"))
+            reset_selection();
+        else
+        {
+            MAILXX_CO_TRY_VOID(note_uid_validity(*result));
+            note_modseq(*result);
+        }
+        co_return result;
     }
 
     result_void enforce_auth_tls_policy(dialog_type& dlg)
@@ -1456,13 +1862,14 @@ private:
         co_return finalize_response(std::move(resp), cmd);
     }
 
-    awaitable<result<response>> append_raw_impl(std::string_view mailbox, std::string_view data,
-        std::string_view flags, std::string_view date_time)
+    awaitable<result<response>> append_literal_impl(std::string_view mailbox, std::string_view data,
+        std::string_view flags, std::string_view date_time, mailxx::detail::message_stream* stream)
     {
+        const auto size = stream ? stream->size() : data.size();
         const bool use_literal_plus = literal_plus_.has_value() && *literal_plus_;
         std::string cmd;
         MAILXX_CO_TRY_ASSIGN(cmd, mailxx::imap::detail::build_append_command(
-            mailbox, data.size(), flags, date_time, use_literal_plus));
+            mailbox, size, flags, date_time, use_literal_plus, utf8_accept_));
 
         std::string tag = std::to_string(++tag_counter_);
         std::string line = tag;
@@ -1471,6 +1878,16 @@ private:
 
         dialog_type* dlg = nullptr;
         MAILXX_CO_TRY_ASSIGN(dlg, dialog_ptr());
+        struct append_guard
+        {
+            client& owner;
+            bool complete = false;
+            ~append_guard()
+            {
+                if (!complete)
+                    owner.break_session();
+            }
+        } transfer{*this};
         std::string_view line_view(line);
         MAILXX_TRY_CO_AWAIT(dlg->write_line_view_r(line_view));
 
@@ -1495,6 +1912,7 @@ private:
 
                 if (is_tagged_line(resp_line, tag))
                 {
+                    transfer.complete = true;
                     if (resp.st == status::no)
                     {
                         co_return imap_fail<response>(
@@ -1547,244 +1965,57 @@ private:
             }
         }
 
-        trace_payload("APPEND", data.size());
-        std::string payload(data);
-        MAILXX_TRY_CO_AWAIT(dlg->write_raw_r(std::move(payload)));
+        trace_payload("APPEND", size);
+        dlg->timeout(options_.timeouts.get_data_transfer(size));
+        result_void written;
+        if (stream)
+        {
+            written = co_await stream->write_to([dlg](std::string_view block) -> awaitable<result_void> {
+                co_return co_await dlg->write_raw_view_r(block);
+            });
+        }
+        else if (!data.empty())
+            written = co_await dlg->write_raw_view_r(data);
+
+        // The literal length excludes the command's final CRLF.
+        constexpr std::string_view end_command = "\r\n";
+        if (written)
+            written = co_await dlg->write_raw_view_r(end_command);
+        if (!written)
+            co_return fail<response>(std::move(written).error());
+        dlg->timeout(options_.timeouts.get_command());
         MAILXX_TRY_CO_AWAIT(read_response_until_tag(*dlg, resp, tag, cmd));
+        transfer.complete = true;
         co_return finalize_response(std::move(resp), cmd);
     }
 
-    class counting_sink : public mailxx::detail::output_sink
-    {
-    public:
-        void write(std::string_view chunk) override { size_ += chunk.size(); }
-        std::size_t size() const noexcept { return size_; }
-
-    private:
-        std::size_t size_{0};
-    };
-
-    class streaming_queue
-    {
-    public:
-        explicit streaming_queue(std::size_t max_buffer = 1 << 16) : max_buffer_(max_buffer) {}
-
-        void push(std::string chunk)
-        {
-            std::unique_lock lk(mutex_);
-            space_cv_.wait(lk, [&] { return buffered_ + chunk.size() <= max_buffer_ || done_; });
-            if (done_)
-                return;
-            buffered_ += chunk.size();
-            queue_.push(std::move(chunk));
-            data_cv_.notify_one();
-        }
-
-        bool pop(std::string& out)
-        {
-            std::unique_lock lk(mutex_);
-            data_cv_.wait(lk, [&] { return !queue_.empty() || done_ || error_; });
-            if (error_)
-                return false;
-            if (queue_.empty())
-                return false;
-            out = std::move(queue_.front());
-            queue_.pop();
-            buffered_ -= out.size();
-            space_cv_.notify_one();
-            return true;
-        }
-
-        void set_done()
-        {
-            std::lock_guard lk(mutex_);
-            done_ = true;
-            data_cv_.notify_all();
-            space_cv_.notify_all();
-        }
-
-        void set_error(std::string msg)
-        {
-            std::lock_guard lk(mutex_);
-            error_ = true;
-            error_msg_ = std::move(msg);
-            done_ = true;
-            data_cv_.notify_all();
-            space_cv_.notify_all();
-        }
-
-        bool has_error() const
-        {
-            std::lock_guard lk(mutex_);
-            return error_;
-        }
-
-        std::string error_msg() const
-        {
-            std::lock_guard lk(mutex_);
-            return error_msg_;
-        }
-
-    private:
-        std::size_t max_buffer_;
-        mutable std::mutex mutex_;
-        std::condition_variable data_cv_;
-        std::condition_variable space_cv_;
-        std::queue<std::string> queue_;
-        std::size_t buffered_{0};
-        bool done_{false};
-        bool error_{false};
-        std::string error_msg_;
-    };
-
-    class streaming_sink : public mailxx::detail::output_sink
-    {
-    public:
-        streaming_sink(streaming_queue* queue, std::size_t flush_threshold = 8192)
-            : queue_(queue), flush_threshold_(flush_threshold)
-        {
-            buffer_.reserve(flush_threshold_);
-        }
-
-        void write(std::string_view chunk) override
-        {
-            buffer_.append(chunk.data(), chunk.size());
-            if (buffer_.size() >= flush_threshold_)
-                flush_buffer();
-        }
-
-        void finalize() { flush_buffer(); }
-
-    private:
-        void flush_buffer()
-        {
-            if (buffer_.empty())
-                return;
-            if (queue_)
-                queue_->push(std::move(buffer_));
-            buffer_.clear();
-            buffer_.reserve(flush_threshold_);
-        }
-
-        streaming_queue* queue_;
-        std::size_t flush_threshold_;
-        std::string buffer_;
-    };
-
-    awaitable<result<response>> append_streaming_impl(std::string_view mailbox, const mailxx::message& msg,
-        std::string_view flags, std::string_view date_time)
-    {
-        counting_sink cnt_sink;
-        message_format_options_t fmt_opts;
-        fmt_opts.dot_escape = false;
-        fmt_opts.add_bcc_header = false;
-        auto fmt_res = msg.format_to(cnt_sink, fmt_opts);
-        if (!fmt_res)
-            co_return mailxx::fail<response>(std::move(fmt_res).error());
-        const std::size_t literal_size = cnt_sink.size();
-
-        const bool use_literal_plus = literal_plus_.has_value() && *literal_plus_;
-        std::string cmd;
-        MAILXX_CO_TRY_ASSIGN(cmd, mailxx::imap::detail::build_append_command(
-            mailbox, literal_size, flags, date_time, use_literal_plus));
-
-        std::string tag = std::to_string(++tag_counter_);
-        std::string line = tag;
-        mailxx::detail::append_space(line);
-        mailxx::detail::append_sv(line, cmd);
-
-        dialog_type* dlg = nullptr;
-        MAILXX_CO_TRY_ASSIGN(dlg, dialog_ptr());
-        std::string_view line_view(line);
-        MAILXX_TRY_CO_AWAIT(dlg->write_line_view_r(line_view));
-
-        response resp;
-        resp.tag = tag;
-
-        if (!use_literal_plus)
-        {
-            while (true)
-            {
-                std::string resp_line;
-                MAILXX_CO_TRY_ASSIGN(resp_line, co_await dlg->read_line_r());
-                handle_line(resp, resp_line, tag);
-                update_literal_plus_from_line(resp_line);
-                if (!resp_line.empty() && resp_line[0] == '+')
-                    break;
-                if (is_tagged_line(resp_line, tag))
-                {
-                    co_return imap_fail<response>(
-                        error_kind::continuation_expected,
-                        "IMAP continuation expected.",
-                        tag,
-                        cmd,
-                        tagged_line_or_text(resp),
-                        resp);
-                }
-            }
-        }
-
-        streaming_queue queue;
-        streaming_sink data_sink(&queue);
-        std::thread producer([&, fmt_opts] {
-            auto res = msg.format_to(data_sink, fmt_opts);
-            if (!res)
-            {
-                queue.set_error(res.error().message);
-                return;
-            }
-            data_sink.finalize();
-            queue.set_done();
-        });
-
-        std::string chunk;
-        while (queue.pop(chunk))
-        {
-            auto write_res = co_await dlg->write_raw_r(std::move(chunk));
-            if (!write_res)
-            {
-                queue.set_done();
-                if (producer.joinable())
-                    producer.join();
-                co_return mailxx::fail<response>(std::move(write_res).error());
-            }
-        }
-        queue.set_done();
-        if (producer.joinable())
-            producer.join();
-        if (queue.has_error())
-            co_return fail<response>(errc::imap_tagged_bad, "mime format error", queue.error_msg());
-
-        while (true)
-        {
-            std::string resp_line;
-            MAILXX_CO_TRY_ASSIGN(resp_line, co_await dlg->read_line_r());
-            handle_line(resp, resp_line, tag);
-            update_literal_plus_from_line(resp_line);
-            MAILXX_TRY_CO_AWAIT(read_literal_if_present(*dlg, resp, resp_line, tag, cmd));
-            if (is_tagged_line(resp_line, tag))
-                break;
-        }
-
-        co_return finalize_response(std::move(resp), cmd);
-    }
-
-    awaitable<result<response>> read_response_impl(dialog_type& dlg, const std::string& tag, std::string_view command)
+    awaitable<result<response>> read_response_impl(dialog_type& dlg, const std::string& tag, std::string_view command,
+        std::optional<std::size_t> sync_limit)
     {
         response resp;
         resp.tag = tag;
 
-        MAILXX_TRY_CO_AWAIT(read_response_until_tag(dlg, resp, tag, command));
+        MAILXX_TRY_CO_AWAIT(read_response_until_tag(dlg, resp, tag, command, sync_limit));
         co_return mailxx::ok(std::move(resp));
     }
 
     awaitable<result_void> read_response_until_tag(dialog_type& dlg, response& resp, const std::string& tag,
-        std::string_view command)
+        std::string_view command, std::optional<std::size_t> sync_limit = std::nullopt)
     {
         while (true)
         {
             std::string line;
             MAILXX_CO_TRY_ASSIGN(line, co_await dlg.read_line_r());
+            // A metadata sync expects only flag data and mailbox status lines.
+            // Bound the response while reading, before allocating any literal.
+            constexpr std::size_t status_allowance = 64;
+            if (sync_limit && ((resp.untagged_lines.size() > *sync_limit &&
+                resp.untagged_lines.size() - *sync_limit > status_allowance) ||
+                parse_literal_suffix(line).state != literal_suffix_state::none))
+            {
+                break_session();
+                co_return fail_void(errc::imap_parse_error, "Unexpected IMAP sync response size or literal.");
+            }
             handle_line(resp, line, tag);
             MAILXX_TRY_CO_AWAIT(read_literal_if_present(dlg, resp, line, tag, command));
 
@@ -2031,7 +2262,7 @@ private:
         if (star != "*")
             return false;
         auto [keyword, rest2] = split_token(rest);
-        if (!iequals_ascii(keyword, "LIST"))
+        if (!iequals_ascii(keyword, "LIST") && !iequals_ascii(keyword, "LSUB"))
             return false;
         rest2 = ltrim(rest2);
         if (rest2.empty() || rest2.front() != '(')
@@ -2272,6 +2503,112 @@ private:
         return false;
     }
 
+    [[nodiscard]] static bool is_imap_atom(std::string_view value)
+    {
+        if (value.empty())
+            return false;
+        for (const unsigned char ch : value)
+        {
+            const bool letter = (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z');
+            const bool digit = ch >= '0' && ch <= '9';
+            if (!letter && !digit && ch != '-')
+                return false;
+        }
+        return true;
+    }
+
+    [[nodiscard]] mailbox_encoding name_encoding() const
+    {
+        return utf8_accept_ ? mailbox_encoding::utf8 : mailbox_encoding::modified_utf7;
+    }
+
+    [[nodiscard]] result<std::string> quoted_mailbox(std::string_view mailbox) const
+    {
+        return encode_mailbox_name(mailbox, name_encoding());
+    }
+
+    [[nodiscard]] static std::string join_fetch_text(const response& resp)
+    {
+        std::string text;
+        bool continuation = false;
+        for (const auto& line : resp.untagged_lines)
+        {
+            if (!text.empty() && !continuation)
+                text.push_back(' ');
+            text.append(line);
+            continuation = parse_literal_suffix(line).state == literal_suffix_state::ok;
+        }
+        return text;
+    }
+
+    static void note_vanished(const response& resp, mailbox_stat& stat)
+    {
+        for (const auto& line : resp.untagged_lines)
+        {
+            auto parsed = parse_vanished(line);
+            if (!parsed)
+                continue;
+            for (const uid_range& range : parsed->ranges)
+                stat.vanished.emplace_back(range.first, range.last);
+        }
+    }
+
+    awaitable<result<response>> uid_fetch_items(std::uint32_t uid, std::string_view item)
+    {
+        std::string cmd;
+        mailxx::detail::append_sv(cmd, "UID FETCH");
+        mailxx::detail::append_space(cmd);
+        mailxx::detail::append_uint(cmd, uid);
+        mailxx::detail::append_sv(cmd, " (");
+        mailxx::detail::append_sv(cmd, item);
+        mailxx::detail::append_char(cmd, ')');
+        co_return co_await command_impl(cmd);
+    }
+
+    awaitable<result<std::pair<response, std::vector<mailbox_folder>>>> list_mailboxes(
+        std::string_view verb, std::string_view reference, std::string_view pattern)
+    {
+        MAILXX_CO_TRY_VOID(mailxx::detail::ensure_no_crlf_or_nul(reference, "reference"));
+        MAILXX_CO_TRY_VOID(mailxx::detail::ensure_no_crlf_or_nul(pattern, "pattern"));
+        std::string ref;
+        std::string pat;
+        MAILXX_CO_TRY_ASSIGN(ref, quoted_mailbox(reference));
+        MAILXX_CO_TRY_ASSIGN(pat, quoted_mailbox(pattern));
+        std::string cmd;
+        mailxx::detail::append_sv(cmd, verb);
+        mailxx::detail::append_space(cmd);
+        mailxx::detail::append_sv(cmd, ref);
+        mailxx::detail::append_space(cmd);
+        mailxx::detail::append_sv(cmd, pat);
+        response resp;
+        MAILXX_CO_TRY_ASSIGN(resp, co_await command_impl(cmd));
+        std::vector<mailbox_folder> folders;
+        for (const auto& line : resp.untagged_lines)
+        {
+            mailbox_folder folder;
+            if (!parse_list_line(line, folder))
+                continue;
+            if (!detail::iequals_ascii(verb, "LIST") && !detail::iequals_ascii(verb, "LSUB"))
+                continue;
+            std::string decoded;
+            MAILXX_CO_TRY_ASSIGN(decoded, decode_mailbox_name(folder.name, name_encoding()));
+            folder.name = std::move(decoded);
+            folders.push_back(std::move(folder));
+        }
+        co_return mailxx::ok(std::make_pair(std::move(resp), std::move(folders)));
+    }
+
+    awaitable<result<response>> mailbox_command(std::string_view verb, std::string_view mailbox)
+    {
+        std::string box;
+        MAILXX_CO_TRY_ASSIGN(box, quoted_mailbox(mailbox));
+        std::string cmd;
+        mailxx::detail::append_sv(cmd, verb);
+        mailxx::detail::append_space(cmd);
+        mailxx::detail::append_sv(cmd, box);
+        co_return co_await command_impl(cmd);
+    }
+
     void note_enabled(std::string_view capability)
     {
         if (to_upper_ascii(capability) == "CONDSTORE")
@@ -2285,33 +2622,40 @@ private:
             utf8_accept_ = true;
     }
 
+    void reset_selection() noexcept
+    {
+        uid_validity_.reset();
+        highest_modseq_.reset();
+    }
+
     void note_modseq(const response& resp)
     {
-        auto scan = [this](std::string_view line)
+        // Only OK response codes belong to the selected mailbox. A STATUS
+        // response can contain HIGHESTMODSEQ for an unrelated mailbox.
+        const auto scan = [this](std::string_view text)
         {
-            constexpr std::string_view key = "HIGHESTMODSEQ";
-            const auto pos = line.find(key);
-            if (pos == std::string_view::npos)
+            text = ltrim(text);
+            if (!text.starts_with('['))
                 return;
-            std::string_view rest = line.substr(pos + key.size());
-            while (!rest.empty() && (rest.front() == ' ' || rest.front() == ']'))
-                rest.remove_prefix(1);
+            const auto end = text.find(']');
+            if (end == text.npos)
+                return;
+            auto [key, rest] = split_token(text.substr(1, end - 1));
+            if (detail::iequals_ascii(key, "NOMODSEQ"))
+                highest_modseq_.reset();
+            if (!detail::iequals_ascii(key, "HIGHESTMODSEQ"))
+                return;
+            rest = ltrim(rest);
+            if (rest.empty())
+                return;
             std::uint64_t value = 0;
-            bool any = false;
-            for (const char ch : rest)
-            {
-                if (ch < '0' || ch > '9')
-                    break;
-                any = true;
-                value = value * 10u + static_cast<std::uint64_t>(ch - '0');
-            }
-            if (any)
+            const auto [ptr, ec] = std::from_chars(rest.data(), rest.data() + rest.size(), value);
+            if (ec == std::errc{} && ptr == rest.data() + rest.size())
                 highest_modseq_ = value;
         };
         for (const auto& line : resp.untagged_lines)
-            scan(line);
-        for (const auto& line : resp.tagged_lines)
-            scan(line);
+            if (auto tail = detail::untagged_tail(line, "OK"))
+                scan(*tail);
         scan(resp.text);
     }
 
@@ -2452,6 +2796,7 @@ private:
     void break_session()
     {
         session_broken_ = true;
+        reset_selection();
         if (!dialog_)
             return;
         mailxx::asio::error_code ec;

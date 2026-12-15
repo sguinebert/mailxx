@@ -7,6 +7,7 @@
 #include <string_view>
 #include <vector>
 #include <optional>
+#include <utility>
 #include <cstddef>
 #include <system_error>
 #include <mailxx/codec/codec.hpp>
@@ -81,6 +82,7 @@ struct mailbox_stat
     std::uint32_t uid_next = 0;
     std::uint32_t uid_validity = 0;
     std::optional<std::uint64_t> highest_modseq;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> vanished;
 };
 
 struct mailbox_folder
@@ -139,14 +141,17 @@ namespace detail
     }
 
     [[nodiscard]] inline result<std::string> build_append_command(std::string_view mailbox, std::size_t size,
-        std::string_view flags, std::string_view date_time, bool literal_plus)
+        std::string_view flags, std::string_view date_time, bool literal_plus, bool utf8_mailbox = false)
     {
         MAILXX_TRY(mailxx::detail::ensure_no_crlf_or_nul(mailbox, "mailbox"));
         MAILXX_TRY(mailxx::detail::ensure_no_crlf_or_nul(flags, "flags"));
         MAILXX_TRY(mailxx::detail::ensure_no_crlf_or_nul(date_time, "date_time"));
 
         std::string mailbox_q;
-        MAILXX_TRY_ASSIGN(mailbox_q, mailxx::imap::to_mailbox(mailbox));
+        if (utf8_mailbox)
+            MAILXX_TRY_ASSIGN(mailbox_q, mailxx::imap::to_astring(mailbox));
+        else
+            MAILXX_TRY_ASSIGN(mailbox_q, mailxx::imap::to_mailbox(mailbox));
         std::string cmd;
         mailxx::detail::append_sv(cmd, "APPEND");
         mailxx::detail::append_space(cmd);
@@ -171,6 +176,166 @@ namespace detail
         mailxx::detail::append_char(cmd, '}');
         return mailxx::ok(std::move(cmd));
     }
+
+    [[nodiscard]] inline std::optional<std::string_view> untagged_tail(std::string_view line, std::string_view keyword)
+    {
+        line = ltrim(line);
+        auto [star, rest] = split_token(line);
+        if (star != "*")
+            return std::nullopt;
+        auto [word, tail] = split_token(rest);
+        if (!iequals_ascii(word, keyword))
+            return std::nullopt;
+        return tail;
+    }
+
+    struct list_scan
+    {
+        std::string_view text;
+        std::size_t i = 0;
+        bool ok = true;
+
+        void skip()
+        {
+            while (i < text.size() && text[i] == ' ')
+                ++i;
+        }
+
+        [[nodiscard]] bool peek(char ch)
+        {
+            skip();
+            return i < text.size() && text[i] == ch;
+        }
+
+        bool take(char ch)
+        {
+            if (!peek(ch))
+            {
+                ok = false;
+                return false;
+            }
+            ++i;
+            return true;
+        }
+
+        [[nodiscard]] bool take_nil()
+        {
+            skip();
+            if (i + 3 > text.size())
+                return false;
+            const auto up = [](char ch)
+            {
+                return (ch >= 'a' && ch <= 'z') ? static_cast<char>(ch - 'a' + 'A') : ch;
+            };
+            if (up(text[i]) != 'N' || up(text[i + 1]) != 'I' || up(text[i + 2]) != 'L')
+                return false;
+            if (i + 3 < text.size())
+            {
+                const char next = text[i + 3];
+                if (next != ' ' && next != '(' && next != ')')
+                    return false;
+            }
+            i += 3;
+            return true;
+        }
+
+        [[nodiscard]] std::optional<std::string> quoted()
+        {
+            if (!take('"'))
+                return std::nullopt;
+            std::string out;
+            while (i < text.size())
+            {
+                const char ch = text[i++];
+                if (ch == '\\')
+                {
+                    if (i >= text.size())
+                    {
+                        ok = false;
+                        return std::nullopt;
+                    }
+                    out.push_back(text[i++]);
+                }
+                else if (ch == '"')
+                    return out;
+                else
+                    out.push_back(ch);
+            }
+            ok = false;
+            return std::nullopt;
+        }
+
+        [[nodiscard]] std::optional<std::string> atom_or_quoted()
+        {
+            skip();
+            if (i < text.size() && text[i] == '"')
+                return quoted();
+            const std::size_t begin = i;
+            while (i < text.size())
+            {
+                const char ch = text[i];
+                if (ch == ' ' || ch == '(' || ch == ')')
+                    break;
+                ++i;
+            }
+            if (begin == i)
+            {
+                ok = false;
+                return std::nullopt;
+            }
+            return std::string(text.substr(begin, i - begin));
+        }
+
+        [[nodiscard]] std::optional<std::uint32_t> nz_number()
+        {
+            skip();
+            if (i >= text.size() || text[i] < '0' || text[i] > '9')
+            {
+                ok = false;
+                return std::nullopt;
+            }
+            std::uint64_t value = 0;
+            while (i < text.size() && text[i] >= '0' && text[i] <= '9')
+            {
+                value = value * 10u + static_cast<std::uint64_t>(text[i] - '0');
+                if (value > 0xffffffffull)
+                {
+                    ok = false;
+                    return std::nullopt;
+                }
+                ++i;
+            }
+            if (value == 0)
+            {
+                ok = false;
+                return std::nullopt;
+            }
+            return static_cast<std::uint32_t>(value);
+        }
+
+        [[nodiscard]] std::optional<std::uint64_t> decimal()
+        {
+            skip();
+            if (i >= text.size() || text[i] < '0' || text[i] > '9')
+            {
+                ok = false;
+                return std::nullopt;
+            }
+            std::uint64_t value = 0;
+            while (i < text.size() && text[i] >= '0' && text[i] <= '9')
+            {
+                const std::uint64_t digit = static_cast<std::uint64_t>(text[i] - '0');
+                if (value > (UINT64_MAX - digit) / 10u)
+                {
+                    ok = false;
+                    return std::nullopt;
+                }
+                value = value * 10u + digit;
+                ++i;
+            }
+            return value;
+        }
+    };
 } // namespace detail
 
 [[nodiscard]] inline bool parse_exists(std::string_view line, std::uint32_t& out)
@@ -270,27 +435,33 @@ inline void parse_mailbox_stat(std::string_view line, mailbox_stat& stat)
     }
 }
 
-[[nodiscard]] inline std::vector<std::uint32_t> parse_search_ids(std::string_view line)
+[[nodiscard]] inline std::vector<std::uint32_t> parse_star_ids(std::string_view line, std::string_view keyword)
 {
     std::vector<std::uint32_t> ids;
-    line = detail::ltrim(line);
-    auto [star, rest] = detail::split_token(line);
-    if (star != "*")
+    auto tail = detail::untagged_tail(line, keyword);
+    if (!tail)
         return ids;
-    auto [keyword, rest2] = detail::split_token(rest);
-    if (!detail::iequals_ascii(keyword, "SEARCH"))
-        return ids;
-    rest2 = detail::ltrim(rest2);
-    while (!rest2.empty())
+    std::string_view rest = detail::ltrim(*tail);
+    while (!rest.empty())
     {
-        auto [id_token, remaining] = detail::split_token(rest2);
+        auto [id_token, remaining] = detail::split_token(rest);
         std::uint32_t value = 0;
         if (!detail::parse_uint32(id_token, value))
             break;
         ids.push_back(value);
-        rest2 = remaining;
+        rest = remaining;
     }
     return ids;
+}
+
+[[nodiscard]] inline std::vector<std::uint32_t> parse_search_ids(std::string_view line)
+{
+    return parse_star_ids(line, "SEARCH");
+}
+
+[[nodiscard]] inline std::vector<std::uint32_t> parse_sort_ids(std::string_view line)
+{
+    return parse_star_ids(line, "SORT");
 }
 
 struct response
@@ -424,6 +595,205 @@ struct flags_and_body
         inner.remove_prefix(space + 1);
     }
     return flags;
+}
+
+struct quota_resource
+{
+    std::string name;
+    std::uint64_t usage = 0;
+    std::uint64_t limit = 0;
+};
+
+struct quota
+{
+    std::string root;
+    std::vector<quota_resource> resources;
+};
+
+struct namespace_entry
+{
+    std::string prefix;
+    std::optional<std::string> delimiter;
+};
+
+struct namespaces
+{
+    std::vector<namespace_entry> personal;
+    std::vector<namespace_entry> other;
+    std::vector<namespace_entry> shared;
+};
+
+struct thread_node
+{
+    std::optional<std::uint32_t> id;
+    std::vector<thread_node> children;
+};
+
+[[nodiscard]] inline std::optional<quota> parse_quota(std::string_view line)
+{
+    auto tail = detail::untagged_tail(line, "QUOTA");
+    if (!tail)
+        return std::nullopt;
+    detail::list_scan scan{*tail};
+    auto root = scan.atom_or_quoted();
+    if (!root || !scan.take('('))
+        return std::nullopt;
+    quota parsed;
+    parsed.root = std::move(*root);
+    while (scan.ok && !scan.peek(')'))
+    {
+        auto name = scan.atom_or_quoted();
+        auto usage = scan.decimal();
+        auto limit = scan.decimal();
+        if (!name || !usage || !limit)
+            return std::nullopt;
+        parsed.resources.push_back(quota_resource{std::move(*name), *usage, *limit});
+    }
+    if (!scan.take(')'))
+        return std::nullopt;
+    scan.skip();
+    if (!scan.ok || scan.i != scan.text.size())
+        return std::nullopt;
+    return parsed;
+}
+
+[[nodiscard]] inline std::optional<std::vector<namespace_entry>> parse_namespace_section(detail::list_scan& scan)
+{
+    scan.skip();
+    if (scan.take_nil())
+        return std::vector<namespace_entry>{};
+    if (!scan.take('('))
+        return std::nullopt;
+    std::vector<namespace_entry> entries;
+    while (scan.ok && scan.peek('('))
+    {
+        if (!scan.take('('))
+            return std::nullopt;
+        auto prefix = scan.quoted();
+        if (!prefix)
+            return std::nullopt;
+        namespace_entry entry;
+        entry.prefix = std::move(*prefix);
+        scan.skip();
+        if (scan.take_nil())
+            entry.delimiter.reset();
+        else
+        {
+            auto delimiter = scan.quoted();
+            if (!delimiter)
+                return std::nullopt;
+            entry.delimiter = std::move(*delimiter);
+        }
+        int depth = 1;
+        while (scan.ok && depth > 0)
+        {
+            if (scan.i >= scan.text.size())
+            {
+                scan.ok = false;
+                return std::nullopt;
+            }
+            const char ch = scan.text[scan.i];
+            if (ch == '"')
+            {
+                if (!scan.quoted())
+                    return std::nullopt;
+                continue;
+            }
+            ++scan.i;
+            if (ch == '(')
+                ++depth;
+            else if (ch == ')')
+                --depth;
+        }
+        if (!scan.ok || depth != 0)
+            return std::nullopt;
+        entries.push_back(std::move(entry));
+    }
+    if (!scan.take(')'))
+        return std::nullopt;
+    return entries;
+}
+
+[[nodiscard]] inline std::optional<namespaces> parse_namespace(std::string_view line)
+{
+    auto tail = detail::untagged_tail(line, "NAMESPACE");
+    if (!tail)
+        return std::nullopt;
+    detail::list_scan scan{*tail};
+    auto personal = parse_namespace_section(scan);
+    auto other = personal ? parse_namespace_section(scan) : std::nullopt;
+    auto shared = other ? parse_namespace_section(scan) : std::nullopt;
+    scan.skip();
+    if (!personal || !other || !shared || !scan.ok || scan.i != scan.text.size())
+        return std::nullopt;
+    return namespaces{std::move(*personal), std::move(*other), std::move(*shared)};
+}
+
+[[nodiscard]] inline thread_node parse_thread_list(detail::list_scan& scan)
+{
+    thread_node node;
+    if (!scan.take('('))
+        return node;
+    scan.skip();
+    if (scan.peek('('))
+    {
+        while (scan.ok && scan.peek('('))
+            node.children.push_back(parse_thread_list(scan));
+        scan.take(')');
+        return node;
+    }
+    auto id = scan.nz_number();
+    if (!id)
+        return node;
+    node.id = *id;
+    thread_node* current = &node;
+    while (scan.ok)
+    {
+        scan.skip();
+        if (scan.i >= scan.text.size())
+        {
+            scan.ok = false;
+            break;
+        }
+        if (scan.text[scan.i] == ')')
+            break;
+        if (scan.text[scan.i] == '(')
+        {
+            current->children.push_back(parse_thread_list(scan));
+            continue;
+        }
+        auto next = scan.nz_number();
+        if (!next)
+            break;
+        thread_node child;
+        child.id = *next;
+        current->children.push_back(std::move(child));
+        current = &current->children.back();
+    }
+    scan.take(')');
+    return node;
+}
+
+[[nodiscard]] inline std::optional<std::vector<thread_node>> parse_thread(std::string_view line)
+{
+    auto tail = detail::untagged_tail(line, "THREAD");
+    if (!tail)
+        return std::nullopt;
+    detail::list_scan scan{*tail};
+    std::vector<thread_node> threads;
+    scan.skip();
+    while (scan.ok && scan.i < scan.text.size())
+    {
+        if (!scan.peek('('))
+        {
+            scan.ok = false;
+            break;
+        }
+        threads.push_back(parse_thread_list(scan));
+    }
+    if (!scan.ok)
+        return std::nullopt;
+    return threads;
 }
 
 struct options

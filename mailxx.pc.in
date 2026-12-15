@@ -1,13 +1,8 @@
-prefix=@prefix@
-exec_prefix=@exec_prefix@
-libdir=@libdir@
-sharedlibdir=@libdir@
 includedir=@includedir@
 
 Name: mailxx
 Description: Cross-platform MIME library for SMTP, POP3, and IMAP protocols
 Version: @PROJECT_VERSION@
-Requires:
-Libs: -L${libdir} -L${sharedlibdir} -lmailxx
-Cflags: -I${includedir}
- 
+Requires: @mailxx_pc_requires@
+Libs: @mailxx_pc_libs@
+Cflags: -I${includedir} @mailxx_pc_cflags@

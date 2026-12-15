@@ -15,8 +15,6 @@ copy at https://opensource.org/licenses/MIT.
 
 
 #include <iostream>
-#include <fstream>
-#include <list>
 #include <boost/asio.hpp>
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/detached.hpp>
@@ -33,11 +31,6 @@ using mailxx::string_t;
 using mailxx::mail_address;
 using mailxx::smtp::auth_method;
 using mailxx::smtp::client;
-using std::ifstream;
-using std::string;
-using std::tuple;
-using std::make_tuple;
-using std::list;
 
 
 int main()
@@ -55,16 +48,14 @@ int main()
             msg.subject("smtps message with attachment");
             msg.content("Here are Aleph0 and Infinity pictures.");
 
-            ifstream ifs1("aleph0.png", std::ios::binary);
-            ifstream ifs2("infinity.png", std::ios::binary);
-            list<tuple<std::istream&, string_t, message::content_type_t>> atts;
-            atts.push_back(make_tuple(std::ref(ifs1), "aleph0.png", message::content_type_t(message::media_type_t::IMAGE, "png")));
-            atts.push_back(make_tuple(std::ref(ifs2), "infinity.png", message::content_type_t(message::media_type_t::IMAGE, "png")));
-            auto attach_res = msg.attach(atts);
-            if (!attach_res)
+            for (const auto* name : {"aleph0.png", "infinity.png"})
             {
-                print_error(attach_res.error());
-                co_return;
+                auto attached = msg.attach_file(name, string_t(name), {message::media_type_t::IMAGE, "png"});
+                if (!attached)
+                {
+                    print_error(attached.error());
+                    co_return;
+                }
             }
 
             // use a server to login over tls connectivity

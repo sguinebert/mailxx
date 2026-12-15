@@ -14,14 +14,11 @@
 #include <mutex>
 #include <algorithm>
 
-#include <boost/asio/awaitable.hpp>
-#include <boost/asio/steady_timer.hpp>
-#include <boost/asio/use_awaitable.hpp>
-#include <boost/asio/any_io_executor.hpp>
+#include <mailxx/detail/asio_decl.hpp>
 
 namespace mailxx {
 
-using namespace boost::asio;
+using namespace mailxx::asio;
 using namespace std::chrono;
 
 /**
@@ -113,9 +110,6 @@ public:
      */
     awaitable<void> acquire()
     {
-        if (!config_.enabled)
-            co_return;
-
         for (;;)
         {
             auto wait_time = try_acquire_impl();
@@ -134,8 +128,6 @@ public:
      */
     bool try_acquire()
     {
-        if (!config_.enabled)
-            return true;
         return try_acquire_impl() == steady_clock::duration::zero();
     }
 
@@ -145,10 +137,9 @@ public:
      */
     steady_clock::duration time_until_available()
     {
+        std::lock_guard lock(mutex_);
         if (!config_.enabled)
             return steady_clock::duration::zero();
-
-        std::lock_guard lock(mutex_);
         refill_tokens();
         
         if (tokens_ >= 1.0)
@@ -182,7 +173,11 @@ public:
     /**
      * Get current configuration.
      */
-    const rate_limit_config& config() const { return config_; }
+    rate_limit_config config() const
+    {
+        std::lock_guard lock(mutex_);
+        return config_;
+    }
 
     /**
      * Get current token count (approximate, for monitoring).
@@ -200,6 +195,8 @@ private:
     steady_clock::duration try_acquire_impl()
     {
         std::lock_guard lock(mutex_);
+        if (!config_.enabled)
+            return steady_clock::duration::zero();
         refill_tokens();
         
         if (tokens_ >= 1.0)

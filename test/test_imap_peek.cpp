@@ -151,6 +151,55 @@ BOOST_AUTO_TEST_CASE(shorter_literal_is_rejected_and_oversized_closes_the_sessio
     server.join();
 }
 
+BOOST_AUTO_TEST_CASE(selection_scopes_uidvalidity_and_modseq_to_one_mailbox)
+{
+    asio::io_context ctx;
+    tcp::acceptor acc(ctx, tcp::endpoint(asio::ip::address_v4::loopback(), 0));
+    const auto port = acc.local_endpoint().port();
+    std::jthread server([&] {
+        tcp::socket sock(ctx);
+        acc.accept(sock);
+        asio::write(sock, asio::buffer(std::string("* PREAUTH ready\r\n")));
+        const auto answer = [&](std::string prefix, std::string status = "OK completed") {
+            const auto tag = tag_of(read_line(sock));
+            asio::write(sock, asio::buffer(prefix + tag + " " + status + "\r\n"));
+        };
+        answer("* OK [UIDVALIDITY 42] valid\r\n* OK [HIGHESTMODSEQ 700] known\r\n");
+        answer("* STATUS Archive (HIGHESTMODSEQ 999)\r\n");
+        answer("* OK [UIDVALIDITY 99] valid\r\n");
+        answer("* OK [UIDVALIDITY 99] valid\r\n* OK [highestmodseq 88] known\r\n");
+        answer("* OK [UIDVALIDITY 13] ignored\r\n", "NO mailbox missing");
+        answer("* OK [UIDVALIDITY 12] valid\r\n* OK [UIDVALIDITY 13] conflict\r\n");
+        answer("* OK [UIDVALIDITY 42] valid\r\n* OK [HIGHESTMODSEQ 812] known\r\n");
+        answer("");
+    });
+
+    auto task = asio::co_spawn(ctx, [port]() -> asio::awaitable<void> {
+        mailxx::imap::client cli(co_await asio::this_coro::executor);
+        BOOST_REQUIRE(co_await cli.connect("127.0.0.1", port));
+        BOOST_REQUIRE(co_await cli.read_greeting());
+        auto inbox = co_await cli.select("INBOX");
+        BOOST_CHECK(inbox && inbox->second.highest_modseq == 700);
+        BOOST_CHECK(co_await cli.command("STATUS Archive (HIGHESTMODSEQ)"));
+        BOOST_CHECK(cli.highest_modseq() == 700);
+        auto archive = co_await cli.select("Archive");
+        BOOST_CHECK(archive && archive->second.uid_validity == 99 && !archive->second.highest_modseq);
+        auto examined = co_await cli.examine("Archive");
+        BOOST_CHECK(examined && examined->second.highest_modseq == 88);
+        auto missing = co_await cli.select("Missing");
+        BOOST_CHECK(!missing && missing.error().code == mailxx::errc::imap_tagged_no);
+        BOOST_CHECK(!cli.highest_modseq());
+        auto conflict = co_await cli.select("Broken");
+        BOOST_CHECK(!conflict && conflict.error().code == mailxx::errc::imap_invalid_state);
+        BOOST_CHECK(co_await cli.select("INBOX"));
+        BOOST_CHECK(cli.highest_modseq() == 812);
+        BOOST_CHECK(co_await cli.close());
+        BOOST_CHECK(!cli.highest_modseq());
+    }, asio::use_future);
+    ctx.run();
+    task.get();
+}
+
 BOOST_AUTO_TEST_CASE(uidvalidity_change_fails_without_replacing_the_retained_value)
 {
     asio::io_context server_ctx;

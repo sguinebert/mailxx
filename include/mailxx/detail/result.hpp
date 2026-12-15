@@ -136,6 +136,9 @@ enum class errc : std::uint32_t
 
     codec_invalid_input,
     mime_parse_error,
+    smtp_submission_unknown,
+    file_io_failed,
+    file_io_unavailable,
 };
 
 /// Convert error code to string
@@ -178,6 +181,9 @@ enum class errc : std::uint32_t
         case errc::pool_config_error: return "pool_config_error";
         case errc::codec_invalid_input: return "codec_invalid_input";
         case errc::mime_parse_error: return "mime_parse_error";
+        case errc::smtp_submission_unknown: return "smtp_submission_unknown";
+        case errc::file_io_failed: return "file_io_failed";
+        case errc::file_io_unavailable: return "file_io_unavailable";
     }
     return "unknown";
 }

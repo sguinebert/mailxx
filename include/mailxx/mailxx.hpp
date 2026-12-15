@@ -13,6 +13,7 @@
 
 #include <mailxx/mime/mailboxes.hpp>
 #include <mailxx/mime/message.hpp>
+#include <mailxx/mime/message_builder.hpp>
 #include <mailxx/mime/mime.hpp>
 
 #include <mailxx/net/dialog.hpp>
@@ -25,6 +26,7 @@
 #include <mailxx/pop3/client.hpp>
 #include <mailxx/smtp/types.hpp>
 #include <mailxx/smtp/client.hpp>
+#include <mailxx/smtp/session.hpp>
 #include <mailxx/storage/maildir.hpp>
 #include <mailxx/storage/mbox.hpp>
 

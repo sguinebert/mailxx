@@ -13,11 +13,6 @@ copy at https://opensource.org/licenses/MIT.
 
 #pragma once
 
-#include <algorithm>
-#include <atomic>
-#include <deque>
-#include <memory>
-#include <mutex>
 #include <utility>
 
 #include <mailxx/detail/asio_decl.hpp>
@@ -78,8 +73,9 @@ public:
     };
 
     explicit async_mutex(mailxx::asio::any_io_executor executor)
-        : executor_(std::move(executor))
+        : permits_(std::move(executor), 1)
     {
+        unlock();
     }
 
     async_mutex(const async_mutex&) = delete;
@@ -89,79 +85,25 @@ public:
     /// @return Success with scoped_lock or error on cancellation/failure.
     mailxx::asio::awaitable<mailxx::result<scoped_lock>> lock()
     {
-        // Use compare_exchange for thread-safe check-and-set
-        bool expected = false;
-        if (locked_.compare_exchange_strong(expected, true, std::memory_order_acquire))
+        // A buffered permit avoids a gap between observing a busy mutex and
+        // registering a waiter. Asio also removes cancelled receives atomically.
+        if (!permits_.try_receive([](mailxx::asio::error_code, bool) {}))
         {
-            co_return mailxx::ok(scoped_lock(*this));
-        }
-
-        auto waiter = std::make_shared<waiter_t>(executor_);
-        waiter->timer.expires_at(mailxx::asio::steady_timer::time_point::max());
-        
-        {
-            std::lock_guard<std::mutex> guard(waiters_mutex_);
-            waiters_.push_back(waiter);
-        }
-
-        auto [ec] = co_await waiter->timer.async_wait(mailxx::asio::use_nothrow_awaitable);
-
-        if (!waiter->ready.load(std::memory_order_acquire))
-        {
-            std::lock_guard<std::mutex> guard(waiters_mutex_);
-            auto it = std::find(waiters_.begin(), waiters_.end(), waiter);
-            if (it != waiters_.end())
-                waiters_.erase(it);
-
+            auto [ec, permit] = co_await permits_.async_receive(mailxx::asio::use_nothrow_awaitable);
             if (ec)
-                co_return mailxx::fail<scoped_lock>(
-                    errc::net_io_failed,
-                    "async_mutex lock wait failed",
-                    ec.message(),
-                    ec);
-            co_return mailxx::fail<scoped_lock>(errc::net_cancelled, "async_mutex lock cancelled");
+                co_return mailxx::fail<scoped_lock>(errc::net_cancelled, "async_mutex lock cancelled",
+                    ec.message(), ec);
         }
-
-        (void)ec;
-        locked_.store(true, std::memory_order_acquire);
         co_return mailxx::ok(scoped_lock(*this));
     }
 
 private:
-    struct waiter_t
-    {
-        explicit waiter_t(mailxx::asio::any_io_executor executor)
-            : timer(std::move(executor))
-        {
-        }
-
-        mailxx::asio::steady_timer timer;
-        std::atomic<bool> ready{false};
-    };
-
     void unlock() noexcept
     {
-        std::shared_ptr<waiter_t> waiter;
-        {
-            std::lock_guard<std::mutex> guard(waiters_mutex_);
-            if (waiters_.empty())
-            {
-                locked_.store(false, std::memory_order_release);
-                return;
-            }
-
-            waiter = waiters_.front();
-            waiters_.pop_front();
-        }
-        
-        waiter->ready.store(true, std::memory_order_release);
-        waiter->timer.cancel();
+        (void)permits_.try_send(mailxx::asio::error_code{}, true);
     }
 
-    mailxx::asio::any_io_executor executor_;
-    std::atomic<bool> locked_{false};
-    mutable std::mutex waiters_mutex_;
-    std::deque<std::shared_ptr<waiter_t>> waiters_;
+    mailxx::asio::experimental::concurrent_channel<void(mailxx::asio::error_code, bool)> permits_;
 };
 
 } // namespace mailxx::detail

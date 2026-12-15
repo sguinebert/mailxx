@@ -52,6 +52,21 @@ BOOST_AUTO_TEST_CASE(require_loopback_rejects_before_connect)
     BOOST_CHECK_NO_THROW(imap_fut.get());
 }
 
+BOOST_AUTO_TEST_CASE(expired_connect_deadline_takes_precedence_over_default_timeout)
+{
+    asio::io_context ctx;
+    auto task = asio::co_spawn(ctx, []() -> asio::awaitable<void> {
+        mailxx::smtp::options opt;
+        opt.timeout = std::chrono::seconds(30);
+        opt.timeouts.connect = std::chrono::milliseconds(0);
+        mailxx::smtp::client cli(co_await asio::this_coro::executor, opt);
+        auto connected = co_await cli.connect("127.0.0.1", 9);
+        BOOST_CHECK(!connected && connected.error().code == mailxx::errc::net_timeout);
+    }, asio::use_future);
+    ctx.run();
+    task.get();
+}
+
 BOOST_AUTO_TEST_CASE(require_loopback_accepts_local_listener)
 {
     asio::io_context server_ctx;

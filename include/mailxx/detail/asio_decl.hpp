@@ -19,23 +19,27 @@ This header simplifies async notation throughout the library.
 #if defined(MAILXX_USE_STANDALONE_ASIO)
 
 #include <asio/version.hpp>
-#if ASIO_VERSION < 121000 // Asio 1.21.0
+#if ASIO_VERSION < 102100 // Asio 1.21.0
 #error "Asio version 1.21.0 or higher is required"
 #endif
 
 // Platform optimizations
 #if defined(__linux__)
 #define ASIO_HAS_IO_URING 1
-#define ASIO_DISABLE_EPOLL 1
 #endif
 
 #include <asio.hpp>
 #include <asio/ssl.hpp>
 
 #if defined(ASIO_HAS_CO_AWAIT)
+#if __has_include(<asio/as_tuple.hpp>)
+#include <asio/as_tuple.hpp>
+#else
 #include <asio/experimental/as_tuple.hpp>
+#endif
 #include <asio/experimental/awaitable_operators.hpp>
 #include <asio/experimental/channel.hpp>
+#include <asio/experimental/concurrent_channel.hpp>
 
 namespace mailxx::asio
 {
@@ -47,6 +51,9 @@ namespace mailxx::asio
     using ::asio::const_buffer;
     using ::asio::mutable_buffer;
     using ::asio::co_spawn;
+    using ::asio::bind_cancellation_slot;
+    using ::asio::cancellation_signal;
+    using ::asio::cancellation_type;
     using ::asio::detached;
     using ::asio::use_awaitable;
     using ::asio::io_context;
@@ -56,6 +63,12 @@ namespace mailxx::asio
     using ::asio::any_io_executor;
 #endif
     using ::asio::steady_timer;
+    using ::asio::thread_pool;
+#if defined(ASIO_HAS_FILE)
+    using ::asio::random_access_file;
+    using ::asio::stream_file;
+#define MAILXX_HAS_ASIO_FILE 1
+#endif
     using ::asio::streambuf;
     namespace experimental = ::asio::experimental;
     
@@ -85,7 +98,11 @@ namespace mailxx::asio
     using executor_t = ::asio::io_context::executor_type;
     
     /// Non-throwing awaitable for use with std::expected
+#if __has_include(<asio/as_tuple.hpp>)
+    inline constexpr auto use_nothrow_awaitable = ::asio::as_tuple(::asio::use_awaitable);
+#else
     inline constexpr auto use_nothrow_awaitable = ::asio::experimental::as_tuple(::asio::use_awaitable);
+#endif
     
     namespace operators = ::asio::experimental::awaitable_operators;
     
@@ -108,7 +125,6 @@ namespace mailxx::asio
 // Platform optimizations
 #if defined(__linux__)
 #define BOOST_ASIO_HAS_IO_URING 1
-#define BOOST_ASIO_DISABLE_EPOLL 1
 #endif
 
 #include <boost/asio.hpp>
@@ -119,6 +135,7 @@ namespace mailxx::asio
 #include <boost/asio/as_tuple.hpp>
 #include <boost/asio/experimental/awaitable_operators.hpp>
 #include <boost/asio/experimental/channel.hpp>
+#include <boost/asio/experimental/concurrent_channel.hpp>
 #include <boost/asio/redirect_error.hpp>
 
 namespace mailxx::asio
@@ -131,6 +148,9 @@ namespace mailxx::asio
     using boost::asio::const_buffer;
     using boost::asio::mutable_buffer;
     using boost::asio::co_spawn;
+    using boost::asio::bind_cancellation_slot;
+    using boost::asio::cancellation_signal;
+    using boost::asio::cancellation_type;
     using boost::asio::detached;
     using boost::asio::use_awaitable;
     using boost::asio::io_context;
@@ -140,6 +160,12 @@ namespace mailxx::asio
     using boost::asio::any_io_executor;
 #endif
     using boost::asio::steady_timer;
+    using boost::asio::thread_pool;
+#if defined(BOOST_ASIO_HAS_FILE)
+    using boost::asio::random_access_file;
+    using boost::asio::stream_file;
+#define MAILXX_HAS_ASIO_FILE 1
+#endif
     using boost::asio::redirect_error;
     using boost::asio::streambuf;
     namespace experimental = boost::asio::experimental;
@@ -179,14 +205,15 @@ namespace mailxx::asio
 
 } // namespace mailxx::asio
 
-    inline constexpr auto use_nothrow_awaitable = boost::asio::as_tuple(boost::asio::use_awaitable);
-
-
 #else
 #error "mailxx requires coroutine support (C++20) and Boost.Asio 1.21+ (Boost 1.78+)"
 #endif
 
 #endif // MAILXX_USE_STANDALONE_ASIO
+
+#if defined(__linux__) && !defined(MAILXX_HAS_ASIO_FILE)
+#error "mailxx on Linux requires Asio file support with io_uring enabled before including Asio"
+#endif
 
 namespace mailxx::asio
 {

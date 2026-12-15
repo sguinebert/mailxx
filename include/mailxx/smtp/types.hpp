@@ -82,20 +82,40 @@ private:
 enum class submission_state
 {
     not_submitted,
-    queued,
+    accepted,
+    queued = accepted, ///< Compatibility name. Check queue_id for a Postfix identifier.
     rejected,
     unknown
+};
+
+struct recipient_result
+{
+    std::string address;
+    reply server; ///< RCPT reply. Status zero means no reply was received.
+
+    [[nodiscard]] bool accepted() const noexcept { return server.is_positive_completion(); }
 };
 
 struct submission
 {
     submission_state state = submission_state::not_submitted;
     reply server;
-    std::string queue_id;
+    std::string queue_id; ///< Empty unless the server returned a recognized queue identifier.
+    std::vector<recipient_result> recipients;
+    std::optional<error_info> error;
 
     [[nodiscard]] explicit operator bool() const noexcept
     {
-        return state == submission_state::queued;
+        return state == submission_state::accepted;
+    }
+
+    [[nodiscard]] result<reply> as_result() &&
+    {
+        if (*this)
+            return ok(std::move(server));
+        if (error)
+            return fail<reply>(std::move(*error));
+        return fail<reply>(errc::smtp_invalid_state, "Message was not submitted.");
     }
 };
 
@@ -219,7 +239,7 @@ struct dsn_options
     /// Check if DSN is requested
     [[nodiscard]] bool enabled() const noexcept
     {
-        return ret != dsn_ret::none || notify != dsn_notify::none || !envid.empty();
+        return ret != dsn_ret::none || notify != dsn_notify::none || !envid.empty() || !orcpt.empty();
     }
     
     /// Convert RET to SMTP parameter string
@@ -353,6 +373,11 @@ struct envelope_ext : envelope
         : envelope(env)
     {
     }
+
+    envelope_ext(const envelope_dsn& env)
+        : envelope(env), dsn(env.dsn)
+    {
+    }
     
     /// Check if any extensions are in use
     [[nodiscard]] bool has_extensions() const noexcept
@@ -450,6 +475,13 @@ struct progress_info_t
 
 /// Progress callback signature
 using progress_callback_t = std::function<void(const progress_info_t&)>;
+
+struct submission_options
+{
+    bool pipelining = false;
+    bool allow_partial = false; ///< Submit to accepted recipients even if some RCPTs failed.
+    progress_callback_t progress;
+};
 
 } // namespace smtp
 } // namespace mailxx

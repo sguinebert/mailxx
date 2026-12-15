@@ -12,6 +12,7 @@ copy at https://opensource.org/licenses/MIT.
 
 #pragma once
 
+#include <algorithm>
 #include <memory>
 #include <vector>
 #include <deque>
@@ -160,7 +161,7 @@ public:
         : executor_(std::move(executor))
         , config_(std::move(config))
         , factory_(std::move(factory))
-        , channel_(executor_, config_.max_connections)
+        , channel_(executor_, std::max<std::size_t>(1, config_.max_connections))
         , shutdown_(false)
     {
         if (!factory_)
@@ -188,6 +189,7 @@ public:
      */
     void set_validator(validator_type validator)
     {
+        std::lock_guard lock(pool_mutex_);
         validator_ = std::move(validator);
     }
     
@@ -202,10 +204,15 @@ public:
         if (!ready)
             co_return ready;
 
-        std::vector<awaitable<mailxx::result_void>> tasks;
+        auto self = this->shared_from_this();
         for (std::size_t i = 0; i < config_.min_connections; ++i)
         {
-            MAILXX_TRY_CO_AWAIT(create_and_add_connection());
+            auto created = co_await try_create(true);
+            if (!created)
+                co_return mailxx::fail_void(std::move(created).error());
+            if (!*created)
+                break;
+            return_connection(std::move(*created), {}, true);
         }
         co_return mailxx::ok();
     }
@@ -225,31 +232,27 @@ public:
         
         auto start_time = std::chrono::steady_clock::now();
         
-        // Update stats
+        auto self = this->shared_from_this();
         {
-            std::lock_guard lock(stats_mutex_);
+            std::lock_guard lock(pool_mutex_);
             ++stats_.acquisitions_total;
+            if (config_.max_pending_requests && stats_.pending_requests >= config_.max_pending_requests)
+                co_return mailxx::fail<pooled_type>(errc::pool_exhausted, "Connection pool exhausted");
             ++stats_.pending_requests;
         }
-        
-        // Check pending limit
-        if (config_.max_pending_requests > 0)
+        struct request_guard
         {
-            std::lock_guard lock(stats_mutex_);
-            if (stats_.pending_requests > config_.max_pending_requests)
+            connection_pool& owner;
+            ~request_guard()
             {
-                --stats_.pending_requests;
-                co_return mailxx::fail<pooled_type>(errc::pool_exhausted, "Connection pool exhausted");
+                std::lock_guard lock(owner.pool_mutex_);
+                --owner.stats_.pending_requests;
             }
-        }
+        } request{*this};
 
         auto result = co_await acquire_impl();
-
-        // Update stats
         {
-            std::lock_guard lock(stats_mutex_);
-            --stats_.pending_requests;
-
+            std::lock_guard lock(pool_mutex_);
             if (result)
             {
                 auto wait_time = std::chrono::steady_clock::now() - start_time;
@@ -291,8 +294,8 @@ public:
         while (true)
         {
             {
-                std::lock_guard lock(stats_mutex_);
-                if (stats_.in_use_connections == 0)
+                std::lock_guard lock(pool_mutex_);
+                if (stats_.in_use_connections == 0 && creating_ == 0 && stats_.pending_requests == 0)
                     break;
             }
             
@@ -304,10 +307,13 @@ public:
                 co_return mailxx::fail_void(errc::net_io_failed, "Pool drain wait failed", ec.message(), ec);
         }
         
-        // Clear idle connections
+        std::deque<pooled_entry> closed;
         {
             std::lock_guard lock(pool_mutex_);
-            idle_connections_.clear();
+            closed.swap(idle_connections_);
+            stats_.connections_closed += closed.size();
+            stats_.total_connections -= closed.size();
+            stats_.idle_connections = 0;
         }
         
         MAILXX_LOG_INFO("POOL", "Pool drained");
@@ -319,7 +325,7 @@ public:
      */
     pool_stats stats() const
     {
-        std::lock_guard lock(stats_mutex_);
+        std::lock_guard lock(pool_mutex_);
         return stats_;
     }
     
@@ -337,7 +343,7 @@ public:
      */
     std::size_t in_use() const
     {
-        std::lock_guard lock(stats_mutex_);
+        std::lock_guard lock(pool_mutex_);
         return stats_.in_use_connections;
     }
     
@@ -346,22 +352,42 @@ public:
      */
     std::size_t size() const
     {
-        std::lock_guard lock(stats_mutex_);
+        std::lock_guard lock(pool_mutex_);
         return stats_.total_connections;
     }
     
     /**
      * Get the pool configuration.
      */
-    const pool_config& config() const { return config_; }
+    pool_config config() const
+    {
+        std::lock_guard lock(pool_mutex_);
+        return config_;
+    }
     
     /**
      * Resize the pool (change max_connections).
      */
     void resize(std::size_t new_max)
     {
-        config_.max_connections = new_max;
-        // Note: excess connections will be closed naturally as they're returned
+        std::deque<pooled_entry> closed;
+        std::size_t wake = 0;
+        {
+            std::lock_guard lock(pool_mutex_);
+            if (new_max > config_.max_connections)
+                wake = std::min(new_max - config_.max_connections, stats_.pending_requests);
+            config_.max_connections = new_max;
+            while (!idle_connections_.empty() && stats_.total_connections > new_max)
+            {
+                closed.push_back(std::move(idle_connections_.back()));
+                idle_connections_.pop_back();
+                --stats_.idle_connections;
+                --stats_.total_connections;
+                ++stats_.connections_closed;
+            }
+        }
+        for (std::size_t i = 0; i < wake; ++i)
+            notify_waiter();
     }
 
 private:
@@ -385,138 +411,129 @@ private:
     awaitable<mailxx::result<pooled_type>> acquire_impl()
     {
         auto self = this->shared_from_this();
-        // Try to get an existing connection
+        const auto deadline = std::chrono::steady_clock::now() + config_.acquire_timeout;
         while (true)
         {
             std::unique_ptr<Client> client;
             connection_metadata metadata;
-            
-            // Check for idle connection
+            validator_type validate;
             {
                 std::lock_guard lock(pool_mutex_);
+                if (shutdown_.load())
+                    co_return mailxx::fail<pooled_type>(errc::pool_invalid_state, "Pool is shutting down");
                 if (!idle_connections_.empty())
                 {
+                    if (config_.validate_on_acquire)
+                        validate = validator_;
                     auto entry = std::move(idle_connections_.front());
                     idle_connections_.pop_front();
                     client = std::move(entry.client);
                     metadata = std::move(entry.metadata);
-                    
-                    std::lock_guard slock(stats_mutex_);
                     --stats_.idle_connections;
-                }
-            }
-            
-            if (client)
-            {
-                // Check if connection is still valid
-                bool should_recycle = false;
-                
-                // Check max lifetime
-                if (config_.max_lifetime.count() > 0 && 
-                    metadata.age() >= config_.max_lifetime)
-                {
-                    should_recycle = true;
-                    MAILXX_LOG_DEBUG("POOL", "Connection exceeded max lifetime, recycling");
-                }
-                
-                // Validate if configured
-                if (!should_recycle && config_.validate_on_acquire && validator_)
-                {
-                    auto valid_res = co_await validator_(*client);
-                    if (!valid_res || !*valid_res)
-                    {
-                        should_recycle = true;
-                        MAILXX_LOG_DEBUG("POOL", "Connection validation failed, recycling");
-                    }
-                }
-                
-                if (should_recycle)
-                {
-                    // Discard this connection and try again
-                    client.reset();
-                    {
-                        std::lock_guard lock(stats_mutex_);
-                        --stats_.total_connections;
-                        ++stats_.connections_recycled;
-                    }
-                    continue;  // Try to get another connection
-                }
-                
-                // Connection is good
-                {
-                    std::lock_guard lock(stats_mutex_);
                     ++stats_.in_use_connections;
                 }
-                
-                co_return mailxx::ok(pooled_type(std::move(client), std::move(metadata), self));
             }
-            
-            // No idle connection available, try to create new one
-            bool can_create = false;
+
+            if (client)
             {
-                std::lock_guard lock(stats_mutex_);
-                can_create = stats_.total_connections < config_.max_connections;
-            }
-            
-            if (can_create)
-            {
-                auto create_res = co_await create_connection();
-                if (create_res)
+                // A suspended validation still occupies a slot. The lease
+                // releases it on failure, cancellation or an exception.
+                pooled_type lease(std::move(client), metadata, self);
+                if ((config_.max_lifetime.count() > 0 && metadata.age() >= config_.max_lifetime) ||
+                    (config_.idle_timeout.count() > 0 && metadata.idle_time() >= config_.idle_timeout))
                 {
-                    client = std::move(*create_res);
-                    {
-                        std::lock_guard lock(stats_mutex_);
-                        ++stats_.total_connections;
-                        ++stats_.connections_created;
-                        ++stats_.in_use_connections;
-                    }
-
-                    co_return mailxx::ok(pooled_type(std::move(client), connection_metadata{}, self));
+                    lease.invalidate();
+                    continue;
                 }
-
-                MAILXX_LOG_WARN("POOL", "Failed to create connection: " << create_res.error().message);
+                if (validate)
                 {
-                    std::lock_guard lock(stats_mutex_);
-                    ++stats_.connections_failed;
+                    lease.invalidate();
+                    auto valid = co_await validate(*lease);
+                    if (!valid || !*valid)
+                        continue;
+                    lease.valid_ = true;
                 }
-                // Fall through to wait
+                if (shutdown_.load())
+                    co_return mailxx::fail<pooled_type>(errc::pool_invalid_state, "Pool is shutting down");
+                co_return mailxx::ok(std::move(lease));
             }
-            
-            // Pool is at capacity, wait for a connection to be returned via channel
-            MAILXX_LOG_DEBUG("POOL", "Pool at capacity, waiting for connection...");
 
-            steady_timer timer(executor_);
-            timer.expires_after(config_.acquire_timeout);
+            auto created = co_await try_create(false);
+            if (!created)
+                co_return mailxx::fail<pooled_type>(std::move(created).error());
+            if (*created)
+                co_return mailxx::ok(pooled_type(std::move(*created), {}, self));
 
+            // A stale notification must never restart the timeout.
+            steady_timer timer(executor_, deadline);
             using namespace mailxx::asio::experimental::awaitable_operators;
-            auto timer_wait = timer.async_wait(use_nothrow_awaitable);
-            auto recv_wait = channel_.async_receive(use_nothrow_awaitable);
-
-            auto res = co_await (std::move(timer_wait) || std::move(recv_wait));
-
-            if (res.index() == 0)
+            auto res = co_await (timer.async_wait(use_nothrow_awaitable) ||
+                channel_.async_receive(use_nothrow_awaitable));
+            if (shutdown_.load())
+                co_return mailxx::fail<pooled_type>(errc::pool_invalid_state, "Pool is shutting down");
+            if (res.index() == 0 && !std::get<0>(std::get<0>(res)))
             {
-                // Timer finished first
-                std::lock_guard lock(stats_mutex_);
+                std::lock_guard lock(pool_mutex_);
                 ++stats_.acquisitions_timeout;
                 co_return mailxx::fail<pooled_type>(errc::pool_timeout, "Connection pool acquire timeout");
             }
-            else
-            {
-                auto [ec] = std::get<1>(res);
-                if (ec)
-                {
-                    if (ec == mailxx::asio::error::make_error_code(mailxx::asio::error::operation_aborted))
-                        continue;
-                    if (shutdown_.load(std::memory_order_acquire))
-                        co_return mailxx::fail<pooled_type>(errc::pool_invalid_state, "Pool is shutting down");
-                    continue;
-                }
-            }
-            // Loop back and try again
+            if (res.index() != 1 || std::get<0>(std::get<1>(res)))
+                co_return mailxx::fail<pooled_type>(errc::net_cancelled, "Connection pool acquire cancelled");
         }
     }
-    
+
+    // An empty success means all slots are occupied. Reserve before the
+    // factory can suspend, including when a warmup races with acquire().
+    awaitable<mailxx::result<std::unique_ptr<Client>>> try_create(bool warming)
+    {
+        {
+            std::lock_guard lock(pool_mutex_);
+            if (shutdown_.load())
+                co_return mailxx::fail<std::unique_ptr<Client>>(errc::pool_invalid_state, "Pool is shutting down");
+            const auto limit = warming ? std::min(config_.min_connections, config_.max_connections)
+                                       : config_.max_connections;
+            if (stats_.total_connections + creating_ >= limit)
+                co_return mailxx::ok(std::unique_ptr<Client>{});
+            ++creating_;
+        }
+
+        struct reservation
+        {
+            connection_pool& owner;
+            bool pending = true;
+            ~reservation()
+            {
+                if (!pending)
+                    return;
+                {
+                    std::lock_guard lock(owner.pool_mutex_);
+                    --owner.creating_;
+                    ++owner.stats_.connections_failed;
+                }
+                owner.notify_waiter();
+            }
+        } slot{*this};
+
+        auto created = co_await create_connection();
+        if (!created)
+            co_return created;
+        if (!*created)
+            co_return mailxx::fail<std::unique_ptr<Client>>(errc::pool_config_error, "Factory returned an empty connection.");
+        {
+            std::lock_guard lock(pool_mutex_);
+            if (shutdown_.load())
+                co_return mailxx::fail<std::unique_ptr<Client>>(errc::pool_invalid_state, "Pool is shutting down");
+            if (stats_.total_connections >= config_.max_connections)
+                co_return mailxx::ok(std::unique_ptr<Client>{});
+            slot.pending = false;
+            --creating_;
+            ++stats_.total_connections;
+            ++stats_.connections_created;
+            ++stats_.in_use_connections;
+        }
+        co_return created;
+    }
+
     awaitable<mailxx::result<std::unique_ptr<Client>>> create_connection()
     {
         unsigned int attempts = 0;
@@ -550,119 +567,49 @@ private:
         co_return mailxx::fail<std::unique_ptr<Client>>(errc::pool_config_error, "Connection creation failed");
     }
     
-    awaitable<mailxx::result_void> create_and_add_connection()
+    void notify_waiter()
     {
-        auto client_res = co_await create_connection();
-        if (!client_res)
-        {
-            MAILXX_LOG_WARN("POOL", "Failed to create warmup connection: " << client_res.error().message);
-            {
-                std::lock_guard lock(stats_mutex_);
-                ++stats_.connections_failed;
-            }
-            co_return mailxx::fail_void(std::move(client_res).error());
-        }
-
-        auto client = std::move(*client_res);
-        {
-            std::lock_guard lock(pool_mutex_);
-            idle_connections_.push_back({std::move(client), connection_metadata{}});
-        }
-
-        {
-            std::lock_guard lock(stats_mutex_);
-            ++stats_.total_connections;
-            ++stats_.idle_connections;
-            ++stats_.connections_created;
-        }
-
-        (void)channel_.try_send(mailxx::asio::error_code{});
-        co_return mailxx::ok();
+        (void)channel_.try_send(mailxx::asio::error_code{}, true);
     }
-    
+
     void return_connection(std::unique_ptr<Client> client, connection_metadata metadata, bool valid)
     {
         {
-            std::lock_guard lock(stats_mutex_);
-            --stats_.in_use_connections;
-        }
-        
-        if (shutdown_.load(std::memory_order_acquire))
-        {
-            // Pool is shutting down, just close the connection
-            client.reset();
-            {
-                std::lock_guard lock(stats_mutex_);
-                --stats_.total_connections;
-                ++stats_.connections_closed;
-            }
-            return;
-        }
-        
-        if (!valid)
-        {
-            // Connection was invalidated, don't return to pool
-            client.reset();
-            {
-                std::lock_guard lock(stats_mutex_);
-                --stats_.total_connections;
-                ++stats_.connections_closed;
-            }
-            return;
-        }
-        
-        // Check max lifetime
-        if (config_.max_lifetime.count() > 0 && metadata.age() >= config_.max_lifetime)
-        {
-            client.reset();
-            {
-                std::lock_guard lock(stats_mutex_);
-                --stats_.total_connections;
-                ++stats_.connections_recycled;
-            }
-            return;
-        }
-        
-        // Return to pool
-        {
             std::lock_guard lock(pool_mutex_);
-            
-            // Don't exceed max connections
-            if (idle_connections_.size() + 1 > config_.max_connections)
+            --stats_.in_use_connections;
+            const bool expired = config_.max_lifetime.count() > 0 && metadata.age() >= config_.max_lifetime;
+            if (shutdown_.load() || !valid || expired || stats_.total_connections > config_.max_connections)
             {
-                client.reset();
-                std::lock_guard slock(stats_mutex_);
                 --stats_.total_connections;
-                ++stats_.connections_closed;
-                return;
+                if (expired)
+                    ++stats_.connections_recycled;
+                else
+                    ++stats_.connections_closed;
             }
-            
-            idle_connections_.push_back({std::move(client), std::move(metadata)});
+            else
+            {
+                idle_connections_.push_back({std::move(client), std::move(metadata)});
+                ++stats_.idle_connections;
+            }
         }
-        
-        {
-            std::lock_guard lock(stats_mutex_);
-            ++stats_.idle_connections;
-        }
-
-        // Notify waiters
-        (void)channel_.try_send(mailxx::asio::error_code{});
+        // Both reusable connections and freed slots can satisfy a waiter.
+        notify_waiter();
     }
-    
+
     any_io_executor executor_;
     pool_config config_;
     factory_type factory_;
     validator_type validator_;
     
     // Channel for signaling (using Asio experimental channel)
-    mailxx::asio::experimental::channel<void(mailxx::asio::error_code)> channel_;
+    mailxx::asio::experimental::concurrent_channel<void(mailxx::asio::error_code, bool)> channel_;
     
     // Connection storage
     mutable std::mutex pool_mutex_;
     std::deque<pooled_entry> idle_connections_;
     
     // Statistics
-    mutable std::mutex stats_mutex_;
+    std::size_t creating_ = 0;
     pool_stats stats_;
     
     // Shutdown flag

@@ -24,7 +24,9 @@ BOOST_AUTO_TEST_CASE(redact_pass)
 
 BOOST_AUTO_TEST_CASE(redact_auth_plain)
 {
-    BOOST_TEST(mailxx::detail::redact_line("AUTH PLAIN dGVzdA==") == "AUTH <redacted>");
+    // Keep the advertised SASL mechanism for diagnostics, as in test_error_detail.
+    BOOST_TEST(mailxx::detail::redact_line("AUTH PLAIN dGVzdA==") == "AUTH PLAIN <redacted>");
+    BOOST_TEST(mailxx::detail::redact_line("AUTH XOAUTH2 sensitive extra") == "AUTH XOAUTH2 <redacted>");
 }
 
 BOOST_AUTO_TEST_CASE(redact_login)

@@ -127,6 +127,16 @@ inline string_t mime::content_type_t::charset() const
 }
 
 
+inline void mime::boundary(const std::string& bound)
+{
+    content_type_.boundary(bound);
+}
+
+inline std::string mime::boundary() const
+{
+    return content_type_.boundary();
+}
+
 inline std::string mime::content_type_t::boundary() const
 {
     if (attributes_.find(ATTR_BOUNDARY) != attributes_.end())

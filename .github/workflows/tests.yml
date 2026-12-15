@@ -1,0 +1,103 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  ctest:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux GCC
+            os: ubuntu-24.04
+            compiler: g++-14
+          - name: Linux Clang
+            os: ubuntu-24.04
+            compiler: clang++-19
+          - name: Windows MinGW
+            os: windows-latest
+            compiler: g++
+          - name: macOS GCC
+            os: macos-latest
+            compiler: g++
+    defaults:
+      run:
+        shell: bash
+    env:
+      CXX: ${{ matrix.compiler }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            g++-14 clang-19 libclang-rt-19-dev cmake ninja-build libboost-dev libboost-regex-dev \
+            libboost-test-dev libasio-dev libssl-dev liburing-dev zlib1g-dev pkg-config strace
+      - name: Install macOS dependencies
+        if: runner.os == 'macOS'
+        run: |
+          brew install boost gcc ninja openssl@3
+          compilers=("$(brew --prefix gcc)"/bin/g++-[0-9]*)
+          "${compilers[0]}" --version
+          echo "CXX=${compilers[0]}" >> "$GITHUB_ENV"
+          echo "CMAKE_PREFIX_PATH=$(brew --prefix openssl@3):$(brew --prefix boost)" >> "$GITHUB_ENV"
+      - name: Install Windows dependencies
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-gcc mingw-w64-x86_64-boost mingw-w64-x86_64-openssl
+            mingw-w64-x86_64-zlib mingw-w64-x86_64-cmake mingw-w64-x86_64-ninja
+      - name: Use MinGW tools
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: cygpath -w /mingw64/bin >> "$GITHUB_PATH"
+      - name: Configure
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_CXX_SCAN_FOR_MODULES=OFF \
+            -Dmailxx_BUILD_DOCUMENTATION=OFF -Dmailxx_BUILD_EXAMPLES=OFF \
+            -Dmailxx_BUILD_TESTS=ON
+      - name: Build and test
+        run: |
+          cmake --build build --parallel 2
+          ctest --test-dir build --output-on-failure --parallel 2 --no-tests=error
+      - name: Verify io_uring submissions during Asio file transfers
+        if: runner.os == 'Linux'
+        run: |
+          strace -f -qq -e trace=io_uring_setup,io_uring_enter -o build/uring.log \
+            ctest --test-dir build --output-on-failure --no-tests=error -R '^test_asio_attachment$'
+          grep -E 'io_uring_setup\(.* = [0-9]+' build/uring.log
+          grep -E 'io_uring_enter\([^,]+, [1-9][0-9]*,.* = [1-9][0-9]*' build/uring.log
+      - name: Compile README examples against the installed package
+        run: |
+          cmake --install build --prefix "$PWD/prefix"
+          cmake -S test/consumer -B consumer -G Ninja -DCMAKE_CXX_SCAN_FOR_MODULES=OFF \
+            -DCMAKE_PREFIX_PATH="$PWD/prefix"
+          cmake --build consumer --parallel 2
+      - name: Test standalone Asio and a package without zlib
+        if: matrix.compiler == 'g++-14'
+        run: |
+          cmake -S . -B no-zlib -G Ninja -Dmailxx_BUILD_DOCUMENTATION=OFF \
+            -Dmailxx_BUILD_EXAMPLES=OFF -Dmailxx_BUILD_TESTS=OFF -DCMAKE_DISABLE_FIND_PACKAGE_ZLIB=ON
+          cmake --install no-zlib --prefix "$PWD/minimal"
+          cmake -S test/consumer -B standalone -G Ninja -DCMAKE_CXX_SCAN_FOR_MODULES=OFF \
+            -DCMAKE_PREFIX_PATH="$PWD/minimal" -DMAILXX_CONSUMER_ASIO=/usr/include
+          cmake --build standalone --parallel 2 --target invoice sync_mailbox dsn
+      - name: Check protocol and concurrency tests with ASan and UBSan
+        if: matrix.compiler == 'clang++-19'
+        run: |
+          cmake -S . -B sanitizer -G Ninja -DCMAKE_CXX_SCAN_FOR_MODULES=OFF \
+            -Dmailxx_BUILD_DOCUMENTATION=OFF -Dmailxx_BUILD_EXAMPLES=OFF -Dmailxx_BUILD_TESTS=ON \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
+          cmake --build sanitizer --parallel 2 --target test_async_mutex test_pool_capacity test_smtp_submission test_imap_append_streaming
+          ctest --test-dir sanitizer --output-on-failure -R 'test_(async_mutex|pool_capacity|smtp_submission|imap_append_streaming)$'

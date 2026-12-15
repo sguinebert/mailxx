@@ -28,7 +28,15 @@ using tcp = asio::ip::tcp;
 static std::string read_line(tcp::socket& socket)
 {
     asio::streambuf buf;
-    asio::read_until(socket, buf, "\r\n");
+    // A non-synchronizing literal can share a packet with the command.
+    while (true)
+    {
+        char ch;
+        asio::read(socket, asio::buffer(&ch, 1));
+        std::ostream(&buf).put(ch);
+        if (ch == '\n')
+            break;
+    }
     std::istream is(&buf);
     std::string line;
     std::getline(is, line);
@@ -60,6 +68,10 @@ BOOST_AUTO_TEST_CASE(append_streaming_literal_plus)
     msg.subject("append");
     msg.content("hello\r\nworld\r\n");
 
+#if defined(MAILXX_HAS_ASIO_FILE)
+    BOOST_REQUIRE(msg.attach_file("aleph0.png", mailxx::string_t("aleph0.png"),
+        message::content_type_t(message::media_type_t::IMAGE, "png")));
+#endif
     std::thread server_thread([&] {
         tcp::socket sock(server_ctx);
         acc.accept(sock);
@@ -71,6 +83,7 @@ BOOST_AUTO_TEST_CASE(append_streaming_literal_plus)
         std::string data(size, '\0');
         asio::read(sock, asio::buffer(data.data(), data.size()));
         received = data;
+        BOOST_CHECK(read_line(sock).empty());
 
         asio::write(sock, asio::buffer(std::string("1 OK append completed\r\n")));
     });
@@ -126,6 +139,7 @@ BOOST_AUTO_TEST_CASE(append_streaming_wait_continuation)
         std::string data(size, '\0');
         asio::read(sock, asio::buffer(data.data(), data.size()));
         received = data;
+        BOOST_CHECK(read_line(sock).empty());
 
         asio::write(sock, asio::buffer(std::string("1 OK append completed\r\n")));
     });

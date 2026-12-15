@@ -8,6 +8,8 @@
 
 namespace mailxx
 {
+struct attachment_source;
+
 namespace detail
 {
 
@@ -15,6 +17,9 @@ struct output_sink
 {
     virtual ~output_sink() = default;
     virtual void write(std::string_view chunk) = 0;
+    // An asynchronous renderer can schedule the payload between two MIME
+    // fragments. Synchronous sinks continue to receive the formatted bytes.
+    virtual bool defer_attachment(const attachment_source&, bool, std::size_t) { return false; }
 };
 
 class string_sink : public output_sink

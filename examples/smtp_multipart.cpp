@@ -15,8 +15,6 @@ copy at https://opensource.org/licenses/MIT.
 
 
 #include <iostream>
-#include <fstream>
-#include <sstream>
 #include <boost/asio.hpp>
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/detached.hpp>
@@ -33,8 +31,6 @@ using mailxx::mail_address;
 using mailxx::mime;
 using mailxx::smtp::auth_method;
 using mailxx::smtp::client;
-using std::ifstream;
-using std::ostringstream;
 
 
 int main()
@@ -56,17 +52,18 @@ int main()
             mime title;
             title.content_type(message::media_type_t::TEXT, "html", "utf-8");
             title.content_transfer_encoding(mime::content_transfer_encoding_t::BIT_8);
-            title.content("<html><head></head><body><h1>??????, ?????!</h1></body></html>");
-
-            ifstream ifs("aleph0.png");
-            ostringstream ofs;
-            ofs << ifs.rdbuf();
+            title.content("<html><body><h1>Hello!</h1><img src=\"cid:aleph0@mailxx.dev\"></body></html>");
 
             mime img;
             img.content_type(message::media_type_t::IMAGE, "png");
             img.content_transfer_encoding(mime::content_transfer_encoding_t::BASE_64);
             img.content_disposition(mime::content_disposition_t::INLINE);
-            img.content(ofs.str());
+            if (auto id = img.content_id("aleph0@mailxx.dev"); !id)
+            {
+                print_error(id.error());
+                co_return;
+            }
+            img.attachment_source({mailxx::source_kind::file_path, "aleph0.png", {}});
             img.name("a0.png");
 
             msg.add_part(title);

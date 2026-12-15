@@ -36,6 +36,7 @@ copy at https://opensource.org/licenses/MIT.
 #include <mailxx/net/upgradable_stream.hpp>
 #include <mailxx/net/dialog.hpp>
 #include <mailxx/net/loopback.hpp>
+#include <mailxx/net/connect.hpp>
 #include <mailxx/net/tls_mode.hpp>
 #include <mailxx/detail/secure_clear.hpp>
 #include <mailxx/mime/message.hpp>
@@ -534,6 +535,7 @@ public:
         return dlg_.stream().peer_certificate_sha256();
     }
 
+    // Drops the username and secret kept for a later reconnect.
     void clear_secrets()
     {
         if (session_snapshot_.secret)
@@ -763,6 +765,8 @@ private:
             mailxx::net::io_stage::resolve));
 
         mailxx::net::upgradable_stream stream(executor);
+        if (options_.timeout)
+            options_.timeouts.default_timeout = *options_.timeout;
         mailxx::asio::error_code connect_ec;
         if (options_.require_loopback)
         {
@@ -771,13 +775,13 @@ private:
                 co_return fail_void(map_pop3_error(error_kind::response),
                     "Loopback address required.",
                     make_pop3_detail("CONNECT", host));
-            auto connected = co_await async_connect(stream.lowest_layer(), loopback, use_nothrow_awaitable);
-            connect_ec = std::get<0>(connected);
+            connect_ec = co_await mailxx::net::connect_with_timeout(
+                stream.lowest_layer(), loopback, options_.timeouts.get_connect());
         }
         else
         {
-            auto connected = co_await async_connect(stream.lowest_layer(), endpoints, use_nothrow_awaitable);
-            connect_ec = std::get<0>(connected);
+            connect_ec = co_await mailxx::net::connect_with_timeout(
+                stream.lowest_layer(), endpoints, options_.timeouts.get_connect());
         }
         MAILXX_CO_TRY_VOID(mailxx::to_result(
             std::tuple<mailxx::asio::error_code>{connect_ec},
@@ -810,8 +814,6 @@ private:
                 co_return mailxx::fail<void>(std::move(tls_res).error());
         }
 
-        if (options_.timeout)
-            options_.timeouts.default_timeout = *options_.timeout;
         dlg_ = dialog_type(std::move(stream), options_.max_line_length, options_.timeouts.get_greeting());
         configure_trace();
         state_ = state_t::CONNECTED;

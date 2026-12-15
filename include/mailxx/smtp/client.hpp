@@ -26,19 +26,17 @@ copy at https://opensource.org/licenses/MIT.
 #include <charconv>
 #include <system_error>
 #include <array>
-#include <queue>
-#include <thread>
-#include <condition_variable>
-#include <mutex>
 
 #include <mailxx/detail/asio_decl.hpp>
 #include <mailxx/detail/log.hpp>
 #include <mailxx/detail/oauth2_retry.hpp>
-#include <mailxx/detail/output_sink.hpp>
+#include <mailxx/detail/message_stream.hpp>
+#include <mailxx/detail/asio_error.hpp>
 #include <mailxx/detail/result.hpp>
 
 #include <mailxx/net/dialog.hpp>
 #include <mailxx/net/loopback.hpp>
+#include <mailxx/net/connect.hpp>
 #include <mailxx/net/error_mapping.hpp>
 #include <mailxx/net/tls_mode.hpp>
 #include <mailxx/net/upgradable_stream.hpp>
@@ -56,7 +54,6 @@ copy at https://opensource.org/licenses/MIT.
 #include <mailxx/detail/reconnection.hpp>
 #include <mailxx/oauth2/token_source.hpp>
 #include <mailxx/smtp/types.hpp>
-#include <mailxx/smtp/error_mapping.hpp>
 #include <mailxx/smtp/error_mapping.hpp>
 
 namespace mailxx::smtp
@@ -184,65 +181,42 @@ public:
         co_return co_await mailxx::detail::oauth2_auth_with_retry(source, auth, should_retry);
     }
 
+    /// Detailed report for a formatted message. RCPT acceptance is separate
+    /// from acceptance of the final message body.
+    awaitable<submission> submit(const mailxx::message& msg, envelope_ext env = {},
+        submission_options opts = {})
+    {
+        auto guard = co_await mutex_.lock();
+        if (!guard)
+            co_return failed_submission(std::move(guard).error());
+        co_return co_await submit_impl(&msg, std::move(env), opts);
+    }
+
+    /// The original send overloads preserve result<reply> for existing callers.
     awaitable<mailxx::result<reply>> send(const mailxx::message& msg, const envelope& env = envelope{})
     {
-        mailxx::detail::async_mutex::scoped_lock guard;
-        MAILXX_CO_TRY_ASSIGN(guard, co_await mutex_.lock());
-        co_return co_await send_impl(msg, env);
+        co_return (co_await submit(msg, env)).as_result();
     }
 
-    /**
-     * Submit an already serialized MIME body.
-     * Dot-stuffing is the only transformation. The result is queued only for
-     * the Postfix queue reply; any other outcome after the final dot stays unknown.
-     */
+    /// Submit pre-serialized bytes, preserving MIME and using BDAT if advertised.
     awaitable<submission> send_frozen(std::span<const std::byte> mime, std::size_t announced_size, const envelope& env)
     {
-        mailxx::detail::async_mutex::scoped_lock guard;
-        auto guard_res = co_await mutex_.lock();
-        if (!guard_res)
-            co_return submission{};
-        guard = std::move(*guard_res);
-        co_return co_await send_frozen_impl(mime, announced_size, env, nullptr);
+        co_return co_await submit_frozen(mime, announced_size, env);
     }
 
-    /**
-     * Submit already serialized octets with DSN parameters on MAIL FROM and RCPT TO.
-     * The body is unchanged. There is no pipelining on this path.
-     */
     awaitable<submission> send_frozen(std::span<const std::byte> mime, std::size_t announced_size, const envelope_dsn& env)
     {
-        mailxx::detail::async_mutex::scoped_lock guard;
-        auto guard_res = co_await mutex_.lock();
-        if (!guard_res)
-            co_return submission{};
-        guard = std::move(*guard_res);
-        co_return co_await send_frozen_impl(mime, announced_size, env, &env.dsn);
+        co_return co_await submit_frozen(mime, announced_size, env);
     }
 
-    /**
-     * Send message with DSN (Delivery Status Notification) support.
-     * Requires server to advertise DSN capability.
-     * 
-     * @param msg The message to send
-     * @param env Extended envelope with DSN options
-     * @return Result containing server reply or error
-     */
     awaitable<mailxx::result<reply>> send(const mailxx::message& msg, const envelope_dsn& env)
     {
-        mailxx::detail::async_mutex::scoped_lock guard;
-        MAILXX_CO_TRY_ASSIGN(guard, co_await mutex_.lock());
-        co_return co_await send_dsn_impl(msg, env);
+        co_return (co_await submit(msg, env)).as_result();
     }
 
-    /**
-     * Send message without buffering the full DATA payload in memory.
-     */
     awaitable<mailxx::result<reply>> send_streaming(const envelope& env, const mailxx::message& msg)
     {
-        mailxx::detail::async_mutex::scoped_lock guard;
-        MAILXX_CO_TRY_ASSIGN(guard, co_await mutex_.lock());
-        co_return co_await send_streaming_impl(env, msg);
+        co_return co_await send(msg, env);
     }
 
     /**
@@ -319,9 +293,7 @@ public:
      */
     awaitable<mailxx::result<reply>> send(const mailxx::message& msg, const envelope_ext& env)
     {
-        mailxx::detail::async_mutex::scoped_lock guard;
-        MAILXX_CO_TRY_ASSIGN(guard, co_await mutex_.lock());
-        co_return co_await send_ext_impl(msg, env);
+        co_return (co_await submit(msg, env)).as_result();
     }
 
     /**
@@ -335,9 +307,9 @@ public:
         const envelope& env,
         progress_callback_t progress)
     {
-        mailxx::detail::async_mutex::scoped_lock guard;
-        MAILXX_CO_TRY_ASSIGN(guard, co_await mutex_.lock());
-        co_return co_await send_with_progress_impl(msg, env, std::move(progress));
+        submission_options opts;
+        opts.progress = std::move(progress);
+        co_return (co_await submit(msg, env, std::move(opts))).as_result();
     }
 
     /**
@@ -363,10 +335,10 @@ public:
     {
         mailxx::detail::async_mutex::scoped_lock guard;
         MAILXX_CO_TRY_ASSIGN(guard, co_await mutex_.lock());
-        if (supports_pipelining())
-            co_return co_await send_pipelined_impl(msg, env);
-        else
-            co_return co_await send_impl(msg, env);  // Fallback to sequential
+        submission_options opts;
+        opts.pipelining = true;
+        opts.allow_partial = supports_pipelining();
+        co_return (co_await submit_impl(&msg, env, opts)).as_result();
     }
 
     awaitable<mailxx::result<reply>> noop()
@@ -397,10 +369,7 @@ public:
         if (!rep_res)
             co_return rep_res;
         reply rep = std::move(*rep_res);
-        dialog_.reset();
-        state_ = state::disconnected;
-        reset_capabilities();
-        remote_host_.clear();
+        disconnect();
         co_return rep;
     }
 
@@ -413,6 +382,8 @@ public:
         return dialog_->stream().peer_certificate_sha256();
     }
 
+    // The client does not keep the password. send_with_reconnection receives
+    // credentials from the caller on each retry. The pool still calls this.
     void clear_secrets() {}
 
     // ==================== Auto-Reconnection ====================
@@ -442,117 +413,98 @@ public:
         return reconnection_policy_.enabled;
     }
 
-    /**
-     * Send message with auto-reconnection on failure.
-     * If the connection is lost during send, automatically reconnects and retries.
-     * 
-     * @param msg The message to send
-     * @param env Optional envelope
-     * @param credentials Optional credentials for re-authentication (username, password, method)
-     * @return Reply from send operation
-     */
+    /// Retry only if the message could not yet have been accepted. An existing
+    /// TLS session requires a caller-owned context to restore the same mode.
+    using reconnect_credentials = std::tuple<std::string, std::string, auth_method>;
+
     awaitable<mailxx::result<reply>> send_with_reconnection(
-        const mailxx::message& msg,
-        const envelope& env,
-        std::optional<std::tuple<std::string, std::string, auth_method>> credentials = std::nullopt)
+        const mailxx::message& msg, const envelope& env,
+        std::optional<reconnect_credentials> credentials = std::nullopt, ssl::context* tls_ctx = nullptr)
     {
-        if (!reconnection_policy_.enabled)
-            co_return co_await send(msg, env);
-        
+        co_return (co_await submit_with_reconnection(msg, env, std::move(credentials), tls_ctx)).as_result();
+    }
+
+    awaitable<submission> submit_with_reconnection(const mailxx::message& msg, envelope_ext env,
+        std::optional<reconnect_credentials> credentials = std::nullopt, ssl::context* tls_ctx = nullptr,
+        submission_options opts = {})
+    {
+        mailxx::detail::secret_guard wipe(credentials ? &std::get<1>(*credentials) : nullptr);
+        auto guard = co_await mutex_.lock();
+        if (!guard)
+            co_return failed_submission(std::move(guard).error());
+
+        const auto mode = active_tls_mode_;
+        const auto sni = active_sni_;
+        const bool authenticated = state_ == state::authenticated;
         unsigned int attempt = 0;
-        error_info last_error;
-        
-        while (true)
+        auto report = co_await submit_impl(&msg, env, opts);
+        while (reconnection_policy_.enabled && report.state == submission_state::not_submitted &&
+               report.error && is_connection_error(*report.error))
         {
-            auto send_res = co_await send(msg, env);
-            if (send_res)
+            // Never replay over a downgraded or unauthenticated connection.
+            if ((mode != net::tls_mode::none && !tls_ctx) || (authenticated && !credentials))
+                co_return report;
+            ++attempt;
+            if (reconnection_policy_.max_attempts && attempt > reconnection_policy_.max_attempts)
             {
-                co_return send_res;
+                if (reconnection_policy_.on_reconnect_failed)
+                    reconnection_policy_.on_reconnect_failed(*report.error);
+                co_return report;
             }
-            
-            last_error = std::move(send_res).error();
-            
-            if (!is_connection_error(last_error))
-                co_return mailxx::fail<reply>(std::move(last_error));
-            
-            while (true)
+            const auto delay = reconnection_policy_.calculate_delay(attempt);
+            if (reconnection_policy_.on_reconnect_attempt && !reconnection_policy_.on_reconnect_attempt(attempt, delay))
+                co_return report;
+
+            steady_timer timer(executor_, delay);
+            auto [ec] = co_await timer.async_wait(use_nothrow_awaitable);
+            if (ec)
+                co_return failed_submission(mailxx::error_from_asio(ec));
+            auto ready = co_await reconnect_impl(mode, sni, tls_ctx, credentials);
+            if (!ready)
             {
-                ++attempt;
-                
-                if (reconnection_policy_.max_attempts > 0 && 
-                    attempt > reconnection_policy_.max_attempts)
-                {
-                    if (reconnection_policy_.on_reconnect_failed)
-                        reconnection_policy_.on_reconnect_failed(last_error);
-                    co_return mailxx::fail<reply>(std::move(last_error));
-                }
-                
-                auto delay = reconnection_policy_.calculate_delay(attempt);
-                
-                if (reconnection_policy_.on_reconnect_attempt)
-                {
-                    if (!reconnection_policy_.on_reconnect_attempt(attempt, delay))
-                        co_return mailxx::fail<reply>(std::move(last_error));
-                }
-                
-                // Wait before reconnecting
-                steady_timer timer(executor_);
-                timer.expires_after(delay);
-                co_await timer.async_wait(use_awaitable);
-                
-                // Reset state
-                dialog_.reset();
-                state_ = state::disconnected;
-                reset_capabilities();
-                
-                // Reconnect
-                auto connect_res = co_await connect_impl(saved_host_, saved_service_);
-                if (!connect_res)
-                {
-                    last_error = std::move(connect_res).error();
-                    if (!is_connection_error(last_error))
-                        co_return mailxx::fail<reply>(std::move(last_error));
-                    continue;
-                }
-                auto greeting_res = co_await read_greeting_impl();
-                if (!greeting_res)
-                {
-                    last_error = std::move(greeting_res).error();
-                    if (!is_connection_error(last_error))
-                        co_return mailxx::fail<reply>(std::move(last_error));
-                    continue;
-                }
-                auto ehlo_res = co_await ehlo_impl({});
-                if (!ehlo_res)
-                {
-                    last_error = std::move(ehlo_res).error();
-                    if (!is_connection_error(last_error))
-                        co_return mailxx::fail<reply>(std::move(last_error));
-                    continue;
-                }
-                
-                // Re-authenticate if credentials provided
-                if (credentials.has_value())
-                {
-                    auto [user, pass, method] = credentials.value();
-                    auto auth_res = co_await authenticate_impl(user, pass, method);
-                    if (!auth_res)
-                    {
-                        last_error = std::move(auth_res).error();
-                        if (!is_connection_error(last_error))
-                            co_return mailxx::fail<reply>(std::move(last_error));
-                        continue;
-                    }
-                }
-                
-                if (reconnection_policy_.on_reconnect_success)
-                    reconnection_policy_.on_reconnect_success();
-                break;
+                report = failed_submission(std::move(ready).error());
+                disconnect();
+                continue;
             }
+            if (reconnection_policy_.on_reconnect_success)
+                reconnection_policy_.on_reconnect_success();
+            report = co_await submit_impl(&msg, env, opts);
         }
+        co_return report;
     }
 
 private:
+    void disconnect()
+    {
+        dialog_.reset();
+        state_ = state::disconnected;
+        reset_capabilities();
+        remote_host_.clear();
+        active_tls_mode_ = net::tls_mode::none;
+        active_sni_.clear();
+    }
+
+    awaitable<result_void> reconnect_impl(net::tls_mode mode, const std::string& sni,
+        ssl::context* tls_ctx, const std::optional<reconnect_credentials>& credentials)
+    {
+        disconnect();
+        const auto initial_mode = mode == net::tls_mode::implicit ? mode : net::tls_mode::none;
+        MAILXX_TRY_CO_AWAIT(connect_impl(saved_host_, saved_service_, initial_mode, tls_ctx, sni));
+        MAILXX_TRY_CO_AWAIT(read_greeting_impl());
+        MAILXX_TRY_CO_AWAIT(ehlo_impl({}));
+        if (mode == net::tls_mode::starttls)
+        {
+            MAILXX_TRY_CO_AWAIT(start_tls_impl(*tls_ctx, sni));
+            MAILXX_TRY_CO_AWAIT(ehlo_impl({}));
+        }
+        if (credentials)
+        {
+            const auto& [user, secret, method] = *credentials;
+            MAILXX_TRY_CO_AWAIT(authenticate_impl(user, secret, method));
+        }
+        co_return mailxx::ok();
+    }
+
     /// Check if an error indicates a connection failure
     [[nodiscard]] static bool is_connection_error(const error_info& err) noexcept
     {
@@ -565,225 +517,10 @@ private:
             case errc::net_io_failed:
             case errc::net_timeout:
             case errc::net_eof:
-            case errc::net_cancelled:
                 return true;
             default:
                 return false;
         }
-    }
-
-    static void append_smtp_data_terminator(std::string& data)
-    {
-        if (ends_with_crlf(data))
-            data += ".\r\n";
-        else
-            data += "\r\n.\r\n";
-    }
-
-    static bool ends_with_crlf(std::string_view data) noexcept
-    {
-        return data.size() >= 2 && data[data.size() - 2] == '\r' && data[data.size() - 1] == '\n';
-    }
-
-    static std::size_t smtp_data_terminator_size(std::string_view data) noexcept
-    {
-        return ends_with_crlf(data) ? 3u : 5u;
-    }
-
-    struct mail_data_info
-    {
-        std::string data;
-        std::size_t size = 0;
-        bool has_8bit = false;
-        bool needs_utf8 = false;
-    };
-
-    class streaming_queue
-    {
-    public:
-        explicit streaming_queue(std::size_t max_buffer = 1 << 16) : max_buffer_(max_buffer) {}
-
-        void push(std::string chunk)
-        {
-            std::unique_lock lk(mutex_);
-            space_cv_.wait(lk, [&] { return buffered_ + chunk.size() <= max_buffer_ || done_; });
-            if (done_)
-                return;
-            buffered_ += chunk.size();
-            queue_.push(std::move(chunk));
-            data_cv_.notify_one();
-        }
-
-        bool pop(std::string& out)
-        {
-            std::unique_lock lk(mutex_);
-            data_cv_.wait(lk, [&] { return !queue_.empty() || done_ || error_; });
-            if (error_)
-                return false;
-            if (queue_.empty())
-                return false;
-            out = std::move(queue_.front());
-            queue_.pop();
-            buffered_ -= out.size();
-            space_cv_.notify_one();
-            return true;
-        }
-
-        void set_done()
-        {
-            std::lock_guard lk(mutex_);
-            done_ = true;
-            data_cv_.notify_all();
-            space_cv_.notify_all();
-        }
-
-        void set_error(std::string msg)
-        {
-            std::lock_guard lk(mutex_);
-            error_ = true;
-            error_msg_ = std::move(msg);
-            done_ = true;
-            data_cv_.notify_all();
-            space_cv_.notify_all();
-        }
-
-        bool has_error() const
-        {
-            std::lock_guard lk(mutex_);
-            return error_;
-        }
-
-        std::string error_msg() const
-        {
-            std::lock_guard lk(mutex_);
-            return error_msg_;
-        }
-
-    private:
-        std::size_t max_buffer_;
-        mutable std::mutex mutex_;
-        std::condition_variable data_cv_;
-        std::condition_variable space_cv_;
-        std::queue<std::string> queue_;
-        std::size_t buffered_{0};
-        bool done_{false};
-        bool error_{false};
-        std::string error_msg_;
-    };
-
-    class smtp_dot_stuffing_sink : public mailxx::detail::output_sink
-    {
-    public:
-        smtp_dot_stuffing_sink(std::size_t flush_threshold = 8192, streaming_queue* queue = nullptr)
-            : flush_threshold_(flush_threshold), queue_(queue)
-        {
-        }
-
-        void write(std::string_view chunk) override
-        {
-            for (unsigned char c : chunk)
-            {
-                if (c & 0x80)
-                    has_8bit_ = true;
-                if (bol_ && c == '.')
-                    add_char('.');
-                add_char(static_cast<char>(c));
-            }
-        }
-
-        void finalize() { flush_buffer(); }
-
-        bool has_8bit() const noexcept { return has_8bit_; }
-        std::size_t size() const noexcept { return total_size_; }
-        bool ends_with_crlf() const noexcept { return last_crlf_; }
-
-    private:
-        void add_char(char c)
-        {
-            last_two_[0] = last_two_[1];
-            last_two_[1] = c;
-            last_crlf_ = (last_two_[0] == '\r' && last_two_[1] == '\n');
-
-            buffer_.push_back(c);
-            ++total_size_;
-            if (buffer_.size() >= flush_threshold_)
-                flush_buffer();
-
-            if (c == '\n')
-            {
-                bol_ = true;
-                prev_cr_ = false;
-            }
-            else if (c == '\r')
-            {
-                prev_cr_ = true;
-                bol_ = false;
-            }
-            else
-            {
-                bol_ = prev_cr_;
-                prev_cr_ = false;
-            }
-        }
-
-        void flush_buffer()
-        {
-            if (buffer_.empty())
-                return;
-            if (queue_)
-                queue_->push(std::move(buffer_));
-            buffer_.clear();
-            buffer_.reserve(flush_threshold_);
-        }
-
-        std::size_t flush_threshold_;
-        streaming_queue* queue_;
-        std::string buffer_;
-        bool bol_{true};
-        bool prev_cr_{false};
-        bool last_crlf_{false};
-        bool has_8bit_{false};
-        std::size_t total_size_{0};
-        std::array<char, 2> last_two_{{0, 0}};
-    };
-
-    static mailxx::result<mail_data_info> prepare_mail_data(const mailxx::message& msg, const std::string& mail_from,
-        const std::vector<std::string>& recipients)
-    {
-        mail_data_info info;
-        message_format_options_t opts;
-        opts.dot_escape = true;
-        opts.add_bcc_header = false;
-        auto fmt_res = msg.format(info.data, opts);
-        if (!fmt_res)
-            return mailxx::fail<mail_data_info>(std::move(fmt_res).error());
-        info.size = info.data.size() + smtp_data_terminator_size(info.data);
-        info.has_8bit = contains_8bit(info.data);
-        info.needs_utf8 = contains_utf8(mail_from);
-        if (!info.needs_utf8)
-        {
-            for (const auto& rcpt : recipients)
-            {
-                if (contains_utf8(rcpt))
-                {
-                    info.needs_utf8 = true;
-                    break;
-                }
-            }
-        }
-        return mailxx::ok(std::move(info));
-    }
-
-    void append_mail_extensions(std::string& cmd, const mail_data_info& info) const
-    {
-        mailxx::smtp::detail::mail_extension_flags flags;
-        flags.use_size = options_.use_size_extension;
-        flags.use_smtputf8 = options_.use_smtputf8;
-        flags.use_8bitmime = options_.use_8bitmime;
-        flags.supports_size = capabilities_known_ && capabilities_.supports("SIZE");
-        flags.supports_smtputf8 = capabilities_known_ && capabilities_.supports("SMTPUTF8");
-        flags.supports_8bitmime = capabilities_known_ && capabilities_.supports("8BITMIME");
-        mailxx::smtp::detail::append_mail_extensions(cmd, info.size, info.has_8bit, info.needs_utf8, flags);
     }
 
     enum class state
@@ -820,26 +557,6 @@ private:
         return mailxx::fail_void(errc::smtp_invalid_state,
             "DATA is refused after an unresolved submission.",
             state_detail("DATA"));
-    }
-
-    submission classify_frozen(reply rep)
-    {
-        submission out;
-        out.server = std::move(rep);
-        if (out.server.is_transient_negative() || out.server.is_permanent_negative())
-        {
-            out.state = submission_state::rejected;
-            return out;
-        }
-        if (auto id = queued_id(out.server))
-        {
-            out.state = submission_state::queued;
-            out.queue_id = std::move(*id);
-            return out;
-        }
-        out.state = submission_state::unknown;
-        data_unresolved_ = true;
-        return out;
     }
 
     void reset_capabilities() noexcept
@@ -1091,21 +808,21 @@ private:
             co_return mailxx::fail<void>(make_net_error(resolve_ec, mailxx::net::io_stage::resolve, "resolve", host, service));
 
         mailxx::net::upgradable_stream stream(executor_);
+        if (options_.timeout)
+            options_.timeouts.default_timeout = *options_.timeout;
         mailxx::asio::error_code connect_ec;
         if (options_.require_loopback)
         {
             const auto loopback = mailxx::net::loopback_endpoints(endpoints);
             if (loopback.empty())
                 co_return fail_void(errc::net_connect_failed, "Loopback address required.", host);
-            auto [ec, endpoint] = co_await async_connect(stream.lowest_layer(), loopback, use_nothrow_awaitable);
-            connect_ec = ec;
-            (void)endpoint;
+            connect_ec = co_await mailxx::net::connect_with_timeout(
+                stream.lowest_layer(), loopback, options_.timeouts.get_connect());
         }
         else
         {
-            auto [ec, endpoint] = co_await async_connect(stream.lowest_layer(), endpoints, use_nothrow_awaitable);
-            connect_ec = ec;
-            (void)endpoint;
+            connect_ec = co_await mailxx::net::connect_with_timeout(
+                stream.lowest_layer(), endpoints, options_.timeouts.get_connect());
         }
         if (connect_ec)
             co_return mailxx::fail<void>(make_net_error(connect_ec, mailxx::net::io_stage::connect, "connect", host, service));
@@ -1129,6 +846,7 @@ private:
             auto resolved_sni = resolve_sni(host, std::move(sni));
             if (!resolved_sni)
                 co_return mailxx::fail<void>(std::move(resolved_sni).error());
+            active_sni_ = *resolved_sni;
             auto tls_res = co_await stream.start_tls(*tls_ctx, std::move(*resolved_sni), options_.tls);
             if (!tls_res)
             {
@@ -1143,11 +861,10 @@ private:
             }
         }
 
-        if (options_.timeout)
-            options_.timeouts.default_timeout = *options_.timeout;
         dialog_.emplace(std::move(stream), mailxx::net::DEFAULT_MAX_LINE_LENGTH, options_.timeouts.get_greeting());
         dialog_->set_peer(host, service);
         configure_trace();
+        active_tls_mode_ = mode == net::tls_mode::implicit ? mode : net::tls_mode::none;
         state_ = state::connected;
         data_unresolved_ = false;
         reset_capabilities();
@@ -1262,6 +979,7 @@ private:
         auto resolved_sni = resolve_sni(remote_host_, std::move(sni));
         if (!resolved_sni)
             co_return mailxx::fail<void>(std::move(resolved_sni).error());
+        active_sni_ = *resolved_sni;
         auto tls_res = co_await stream.start_tls(context, std::move(*resolved_sni), options_.tls);
         if (!tls_res)
         {
@@ -1278,6 +996,7 @@ private:
         dialog_.emplace(std::move(stream), max_len, timeout);
         dialog_->set_peer(saved_host_, saved_service_);
         configure_trace();
+        active_tls_mode_ = net::tls_mode::starttls;
         state_ = state::tls;
         reset_capabilities();
         co_return mailxx::ok();
@@ -1334,1141 +1053,325 @@ private:
         co_return mailxx::ok();
     }
 
-    awaitable<mailxx::result<reply>> send_impl(const mailxx::message& msg, const envelope& env)
+    static submission failed_submission(error_info error)
     {
-        if (auto gate = ensure_data_permitted(); !gate)
-            co_return mailxx::fail<reply>(std::move(gate).error());
-        if (!has_greeting())
-            co_return fail<reply>(errc::smtp_invalid_state, "Send requires a greeting.", state_detail("SEND"));
+        submission report;
+        report.error = std::move(error);
+        return report;
+    }
+
+    awaitable<submission> submit_frozen(std::span<const std::byte> bytes, std::size_t announced_size, envelope_ext env)
+    {
+        auto guard = co_await mutex_.lock();
+        if (!guard)
+            co_return failed_submission(std::move(guard).error());
+        if (bytes.size() != announced_size || bytes.size() < 2)
+            co_return failed_submission(make_error(errc::smtp_invalid_state, "Invalid frozen message size."));
+        const std::string_view raw(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+        if (!raw.ends_with("\r\n") || raw.find('\0') != raw.npos)
+            co_return failed_submission(make_error(errc::mime_parse_error, "Frozen MIME must end in CRLF and contain no NUL."));
+        co_return co_await submit_impl(nullptr, std::move(env), {}, raw);
+    }
+
+    awaitable<submission> submit_impl(const message* msg, envelope_ext env,
+        const submission_options& opts, std::string_view frozen = {})
+    {
+        submission report;
+        result_void result;
+        try
+        {
+            result = co_await run_transaction(report, msg, env, opts, frozen);
+        }
+        catch (const asio::system_error& ex)
+        {
+            if (ex.code() != asio::error::operation_aborted)
+                throw;
+            result = fail_void(errc::net_cancelled, "SMTP submission cancelled.", std::string{}, ex.code());
+        }
+        if (!result)
+        {
+            auto error = std::move(result).error();
+            if (report.state == submission_state::unknown)
+            {
+                error.detail = "cause=" + std::string(to_string(error.code)) + "\n" + error.detail;
+                error.code = errc::smtp_submission_unknown;
+                error.message = "SMTP acceptance is unknown. Automatic retry suppressed.";
+            }
+            report.error = std::move(error);
+        }
+        co_return report;
+    }
+
+    result_void check_envelope(envelope_ext& env, const message* msg) const
+    {
+        MAILXX_TRY(ensure_data_permitted());
         if (!has_helo_or_ehlo())
-            co_return fail<reply>(errc::smtp_invalid_state, "Send requires EHLO/HELO.", state_detail("SEND"));
-
-        std::string mail_from = env.mail_from;
-        if (mail_from.empty())
+            return fail_void(errc::smtp_invalid_state, "Send requires EHLO/HELO.", state_detail("SEND"));
+        if (msg)
         {
-            const auto sender = msg.sender();
-            if (!sender.address.empty())
-                mail_from = sender.address;
-            else
+            if (env.mail_from.empty())
             {
-                const auto from = msg.from();
-                if (!from.addresses.empty())
-                    mail_from = from.addresses.front().address;
-            }
-        }
-        if (mail_from.empty())
-            co_return fail<reply>(errc::smtp_invalid_state, "Mail sender is missing.", command_detail("MAIL FROM"));
-        {
-            auto check = validate_no_crlf_or_nul(mail_from, "mail_from");
-            if (!check)
-                co_return mailxx::fail<reply>(std::move(check).error());
-        }
-
-        std::vector<std::string> recipients = env.rcpt_to;
-        if (recipients.empty())
-            recipients = collect_recipients(msg);
-        recipients = dedup(recipients);
-        if (recipients.empty())
-            co_return fail<reply>(errc::smtp_invalid_state, "No recipients.", command_detail("RCPT TO"));
-
-        auto info_res = prepare_mail_data(msg, mail_from, recipients);
-        if (!info_res)
-            co_return mailxx::fail<reply>(std::move(info_res).error());
-        mail_data_info info = std::move(*info_res);
-
-        std::string cmd;
-        mailxx::detail::append_sv(cmd, "MAIL FROM: ");
-        mailxx::detail::append_angle_addr(cmd, mail_from);
-        append_mail_extensions(cmd, info);
-        auto rep_res = co_await command_impl(cmd);
-        if (!rep_res)
-            co_return rep_res;
-        reply rep = std::move(*rep_res);
-        if (!rep.is_positive_completion())
-            co_return smtp_fail<reply>(command_kind::mail_from, rep, cmd);
-
-        for (const auto& rcpt : recipients)
-        {
-            auto check = validate_no_crlf_or_nul(rcpt, "rcpt_to");
-            if (!check)
-                co_return mailxx::fail<reply>(std::move(check).error());
-            cmd.clear();
-            mailxx::detail::append_sv(cmd, "RCPT TO: ");
-            mailxx::detail::append_angle_addr(cmd, rcpt);
-            rep_res = co_await command_impl(cmd);
-            if (!rep_res)
-                co_return rep_res;
-            rep = std::move(*rep_res);
-            if (!rep.is_positive_completion())
-                co_return smtp_fail<reply>(command_kind::rcpt_to, rep, cmd);
-        }
-
-        rep_res = co_await command_impl("DATA");
-        if (!rep_res)
-            co_return rep_res;
-        rep = std::move(*rep_res);
-        if (!rep.is_positive_intermediate())
-            co_return smtp_fail<reply>(command_kind::data_cmd, rep, "DATA");
-
-        append_smtp_data_terminator(info.data);
-        trace_payload("DATA", info.data.size());
-        MAILXX_TRY_CO_AWAIT(dialog().write_raw_r(std::move(info.data)));
-
-        rep_res = co_await read_reply_impl("DATA");
-        if (!rep_res)
-            co_return rep_res;
-        rep = std::move(*rep_res);
-        if (!rep.is_positive_completion())
-            co_return smtp_fail<reply>(command_kind::data_body, rep, "DATA");
-
-        co_return rep;
-    }
-
-    awaitable<submission> send_frozen_bdat(const char* raw, std::size_t size)
-    {
-        if (!dialog_ || raw == nullptr)
-            co_return submission{};
-        auto gate = ensure_data_permitted();
-        if (!gate)
-            co_return submission{};
-
-        dialog().timeout(options_.timeouts.get_data_transfer(size));
-        std::size_t off = 0;
-        while (off < size)
-        {
-            const std::size_t chunk = std::min(frozen_write_block, size - off);
-            const bool last = off + chunk == size;
-            std::string cmd;
-            mailxx::detail::append_sv(cmd, "BDAT ");
-            mailxx::detail::append_uint(cmd, static_cast<std::uint64_t>(chunk));
-            if (last)
-                mailxx::detail::append_sv(cmd, " LAST");
-            arm_smtp_command(cmd);
-            std::string_view cmd_view(cmd);
-            auto written = co_await dialog().write_line_view_r(cmd_view);
-            if (!written)
-                co_return submission{};
-            const std::string_view body(raw + off, chunk);
-            written = co_await dialog().write_raw_view_r(body);
-            if (!written)
-            {
-                data_unresolved_ = true;
-                submission out;
-                out.state = submission_state::unknown;
-                co_return out;
-            }
-            auto rep_res = co_await read_reply_impl(cmd);
-            if (!rep_res)
-            {
-                data_unresolved_ = true;
-                submission out;
-                out.state = submission_state::unknown;
-                co_return out;
-            }
-            reply rep = std::move(*rep_res);
-            if (!last)
-            {
-                if (!rep.is_positive_completion())
+                env.mail_from = msg->sender().address;
+                if (env.mail_from.empty())
                 {
-                    submission out;
-                    out.server = std::move(rep);
-                    out.state = submission_state::rejected;
-                    co_return out;
+                    const auto from = msg->from();
+                    if (!from.addresses.empty())
+                        env.mail_from = from.addresses.front().address;
                 }
-                off += chunk;
-                continue;
             }
-            co_return classify_frozen(std::move(rep));
+            if (env.rcpt_to.empty())
+                env.rcpt_to = collect_recipients(*msg);
+            env.rcpt_to = dedup(env.rcpt_to);
         }
-        co_return submission{};
-    }
-
-    awaitable<submission> send_frozen_impl(std::span<const std::byte> mime, std::size_t announced_size, const envelope& env,
-        const dsn_options* dsn)
-    {
-        if (data_unresolved_ || !options_.timeout)
-            co_return submission{};
-        if (mime.size() != announced_size || mime.size() < 2)
-            co_return submission{};
-
-        const auto* raw = reinterpret_cast<const char*>(mime.data());
-        if (raw[mime.size() - 2] != '\r' || raw[mime.size() - 1] != '\n')
-            co_return submission{};
-
-        bool has_8bit = false;
-        for (std::size_t i = 0; i < mime.size(); ++i)
-        {
-            const unsigned char ch = static_cast<unsigned char>(raw[i]);
-            if (ch == 0)
-                co_return submission{};
-            if (ch > 127)
-                has_8bit = true;
-        }
-
         if (env.mail_from.empty() || env.rcpt_to.empty())
-            co_return submission{};
-        if (!validate_no_crlf_or_nul(env.mail_from, "mail_from"))
-            co_return submission{};
-        for (const auto& rcpt : env.rcpt_to)
+            return fail_void(errc::smtp_invalid_state, "Missing sender or recipients.", command_detail("MAIL FROM"));
+        MAILXX_TRY(validate_no_crlf_or_nul(env.mail_from, "mail_from"));
+        for (const auto& address : env.rcpt_to)
         {
-            if (rcpt.empty() || !validate_no_crlf_or_nul(rcpt, "rcpt_to"))
-                co_return submission{};
+            if (address.empty())
+                return fail_void(errc::smtp_invalid_state, "Empty recipient.", command_detail("RCPT TO"));
+            MAILXX_TRY(validate_no_crlf_or_nul(address, "rcpt_to"));
         }
-        if (!has_greeting() || !has_helo_or_ehlo())
-            co_return submission{};
-        if (supports_size())
-        {
-            const auto limit = get_size_limit();
-            if (limit.exceeds(announced_size))
-                co_return submission{};
-        }
+        if (env.dsn.enabled() && !supports_dsn())
+            return fail_void(errc::smtp_bad_reply, "DSN requested but not supported by server.", command_detail("MAIL FROM"));
+        MAILXX_TRY(validate_no_crlf_or_nul(env.dsn.envid, "dsn.envid"));
+        MAILXX_TRY(validate_no_crlf_or_nul(env.dsn.orcpt, "dsn.orcpt"));
+        return ok();
+    }
 
-        if (options_.timeout)
-            options_.timeouts.default_timeout = *options_.timeout;
+    result<std::string> mail_command(const envelope_ext& env, std::size_t size, bool has_8bit) const
+    {
+        const auto declared = env.size ? env.size : size;
+        if (get_size_limit().exceeds(std::max(size, declared)))
+            return fail<std::string>(errc::smtp_invalid_state, "Message exceeds server size limit.", command_detail("MAIL FROM"));
+        const bool utf8 = env.smtputf8 || contains_utf8(env.mail_from) ||
+            std::any_of(env.rcpt_to.begin(), env.rcpt_to.end(), contains_utf8);
+        if (utf8 && (!options_.use_smtputf8 || !supports_smtputf8()))
+            return fail<std::string>(errc::smtp_bad_reply, "SMTPUTF8 required but not available.", command_detail("MAIL FROM"));
+        if (env.body == body_type::bit8 && !supports_8bitmime())
+            return fail<std::string>(errc::smtp_bad_reply, "8BITMIME required but not available.", command_detail("MAIL FROM"));
 
-        bool needs_utf8 = contains_utf8(env.mail_from);
-        if (!needs_utf8)
+        const detail::mail_extension_flags flags{
+            options_.use_size_extension, options_.use_smtputf8, options_.use_8bitmime,
+            supports_size(), supports_smtputf8(), supports_8bitmime()
+        };
+        std::string line = "MAIL FROM: ";
+        mailxx::detail::append_angle_addr(line, env.mail_from);
+        const bool use_8bit = env.body == body_type::bit8 || (env.body == body_type::auto_detect && has_8bit);
+        detail::append_mail_extensions(line, declared, use_8bit, utf8, flags);
+        if (env.body == body_type::bit7 && flags.supports_8bitmime && flags.use_8bitmime)
+            line += " BODY=7BIT";
+        if (env.dsn.ret != dsn_ret::none)
+            line += " RET=" + env.dsn.ret_string();
+        if (!env.dsn.envid.empty())
+            line += " ENVID=" + env.dsn.envid;
+        return ok(std::move(line));
+    }
+
+    static std::string recipient_command(const std::string& address, const dsn_options& dsn, bool frozen)
+    {
+        std::string line = "RCPT TO: ";
+        mailxx::detail::append_angle_addr(line, address);
+        if (dsn.notify != dsn_notify::none)
+            line += " NOTIFY=" + dsn.notify_string();
+        if (!dsn.orcpt.empty())
+            line += " ORCPT=rfc822;" + dsn.orcpt;
+        else if (!frozen && dsn.notify != dsn_notify::none)
+            line += " ORCPT=rfc822;" + address;
+        return line;
+    }
+
+    result_void rejected(submission& report, command_kind kind, const reply& rep, std::string_view command) const
+    {
+        report.server = rep;
+        if (rep.is_transient_negative() || rep.is_permanent_negative())
+            report.state = submission_state::rejected;
+        return smtp_fail<void>(kind, rep, command);
+    }
+
+    awaitable<result_void> send_envelope(submission& report, const envelope_ext& env, const std::string& mail,
+        const submission_options& opts, bool frozen)
+    {
+        const bool pipeline = opts.pipelining && supports_pipelining();
+        report.recipients.reserve(env.rcpt_to.size());
+        for (const auto& address : env.rcpt_to)
+            report.recipients.push_back({address, {}});
+
+        if (pipeline)
         {
-            for (const auto& rcpt : env.rcpt_to)
+            arm_smtp_command(mail);
+            const std::string_view line(mail);
+            MAILXX_TRY_CO_AWAIT(dialog().write_line_view_r(line));
+            for (const auto& rcpt : report.recipients)
             {
-                if (contains_utf8(rcpt))
-                {
-                    needs_utf8 = true;
-                    break;
-                }
+                const auto cmd = recipient_command(rcpt.address, env.dsn, frozen);
+                arm_smtp_command(cmd);
+                const std::string_view view(cmd);
+                MAILXX_TRY_CO_AWAIT(dialog().write_line_view_r(view));
             }
         }
 
-        mail_data_info info;
-        info.size = announced_size;
-        info.has_8bit = has_8bit;
-        info.needs_utf8 = needs_utf8;
+        // Even a rejected pipelined MAIL has one pending reply per RCPT.
+        arm_smtp_command(mail);
+        reply sender;
+        MAILXX_CO_TRY_ASSIGN(sender, co_await (pipeline ? read_reply_impl(mail) : command_impl(mail)));
+        if (sender.status == 421 || (!pipeline && !sender.is_positive_completion()))
+            co_return rejected(report, command_kind::mail_from, sender, mail);
 
-        std::string cmd;
-        if (dsn != nullptr && dsn->enabled() && !supports_dsn())
-            co_return submission{};
-
-        mailxx::detail::append_sv(cmd, "MAIL FROM: ");
-        mailxx::detail::append_angle_addr(cmd, env.mail_from);
-        append_mail_extensions(cmd, info);
-        if (dsn != nullptr && dsn->enabled())
+        const recipient_result* first_rejected = nullptr;
+        bool any_accepted = false;
+        for (auto& rcpt : report.recipients)
         {
-            const std::string ret = dsn->ret_string();
-            if (!ret.empty())
-            {
-                mailxx::detail::append_sv(cmd, " RET=");
-                mailxx::detail::append_sv(cmd, ret);
-            }
-            if (!dsn->envid.empty())
-            {
-                if (!validate_no_crlf_or_nul(dsn->envid, "dsn.envid"))
-                    co_return submission{};
-                mailxx::detail::append_sv(cmd, " ENVID=");
-                mailxx::detail::append_sv(cmd, dsn->envid);
-            }
+            const auto cmd = recipient_command(rcpt.address, env.dsn, frozen);
+            arm_smtp_command(cmd);
+            MAILXX_CO_TRY_ASSIGN(rcpt.server, co_await (pipeline ? read_reply_impl(cmd) : command_impl(cmd)));
+            if (rcpt.accepted())
+                any_accepted = true;
+            else if (!first_rejected)
+                first_rejected = &rcpt;
+            if (rcpt.server.status == 421 || (!pipeline && !opts.allow_partial && !rcpt.accepted()))
+                co_return rejected(report, command_kind::rcpt_to, rcpt.server, cmd);
         }
-        auto rep_res = co_await command_impl(cmd);
-        if (!rep_res)
-            co_return submission{};
-        reply rep = std::move(*rep_res);
-        if (!rep.is_positive_completion())
-        {
-            submission out;
-            out.server = std::move(rep);
-            co_return out;
-        }
+        if (!sender.is_positive_completion())
+            co_return rejected(report, command_kind::mail_from, sender, mail);
+        if (first_rejected && (!opts.allow_partial || !any_accepted))
+            co_return rejected(report, command_kind::rcpt_to, first_rejected->server,
+                recipient_command(first_rejected->address, env.dsn, frozen));
+        co_return ok();
+    }
 
-        for (const auto& rcpt : env.rcpt_to)
+    // Mark the point at which a transport failure can no longer prove that
+    // the server did not accept the message. Only a final reply resolves it.
+    void begin_commit(submission& report)
+    {
+        data_unresolved_ = true;
+        report.state = submission_state::unknown;
+    }
+
+    awaitable<result_void> final_reply(submission& report, std::string_view command)
+    {
+        reply rep;
+        MAILXX_CO_TRY_ASSIGN(rep, co_await read_reply_impl(command));
+        if (rep.is_positive_completion())
         {
-            cmd.clear();
-            mailxx::detail::append_sv(cmd, "RCPT TO: ");
-            mailxx::detail::append_angle_addr(cmd, rcpt);
-            if (dsn != nullptr && dsn->enabled())
-            {
-                const std::string notify = dsn->notify_string();
-                if (!notify.empty())
-                {
-                    mailxx::detail::append_sv(cmd, " NOTIFY=");
-                    mailxx::detail::append_sv(cmd, notify);
-                }
-                if (!dsn->orcpt.empty())
-                {
-                    if (!validate_no_crlf_or_nul(dsn->orcpt, "dsn.orcpt"))
-                        co_return submission{};
-                    mailxx::detail::append_sv(cmd, " ORCPT=rfc822;");
-                    mailxx::detail::append_sv(cmd, dsn->orcpt);
-                }
-            }
-            rep_res = co_await command_impl(cmd);
-            if (!rep_res)
-                co_return submission{};
-            rep = std::move(*rep_res);
+            report.state = submission_state::accepted;
+            data_unresolved_ = false;
+            if (auto id = queued_id(rep))
+                report.queue_id = std::move(*id);
+            report.server = std::move(rep);
+            co_return ok();
+        }
+        if (rep.is_transient_negative() || rep.is_permanent_negative())
+            data_unresolved_ = false;
+        co_return rejected(report, command_kind::data_body, rep, command);
+    }
+
+    awaitable<result_void> send_frozen_bdat(submission& report, std::string_view raw)
+    {
+        while (!raw.empty())
+        {
+            const auto block = raw.substr(0, frozen_write_block);
+            raw.remove_prefix(block.size());
+            std::string cmd = "BDAT " + std::to_string(block.size());
+            if (raw.empty())
+                cmd += " LAST";
+            arm_smtp_command(cmd);
+            const std::string_view line(cmd);
+            MAILXX_TRY_CO_AWAIT(dialog().write_line_view_r(line));
+            dialog().timeout(options_.timeouts.get_data_transfer(block.size()));
+            if (raw.empty())
+                begin_commit(report);
+            MAILXX_TRY_CO_AWAIT(dialog().write_raw_view_r(block));
+            if (raw.empty())
+                co_return co_await final_reply(report, cmd);
+
+            reply rep;
+            MAILXX_CO_TRY_ASSIGN(rep, co_await read_reply_impl(cmd));
             if (!rep.is_positive_completion())
-            {
-                submission out;
-                out.server = std::move(rep);
-                co_return out;
-            }
+                co_return rejected(report, command_kind::data_body, rep, cmd);
         }
+        co_return fail_void(errc::smtp_invalid_state, "Empty BDAT payload.");
+    }
 
-        if (supports_chunking())
-            co_return co_await send_frozen_bdat(raw, mime.size());
+    awaitable<result_void> send_data(submission& report, mailxx::detail::message_stream* stream,
+        std::string_view frozen, const progress_callback_t& progress)
+    {
+        reply rep;
+        MAILXX_CO_TRY_ASSIGN(rep, co_await command_impl("DATA"));
+        if (rep.status != 354)
+            co_return rejected(report, command_kind::data_cmd, rep, "DATA");
 
-        rep_res = co_await command_impl("DATA");
-        if (!rep_res)
-            co_return submission{};
-        rep = std::move(*rep_res);
-        if (!rep.is_positive_intermediate())
-        {
-            submission out;
-            out.server = std::move(rep);
-            co_return out;
-        }
-
-        trace_payload("DATA", announced_size);
-        dialog().timeout(options_.timeouts.get_data_transfer(static_cast<std::size_t>(announced_size)));
-        std::string block;
-        block.reserve(frozen_write_block);
+        const auto size = stream ? stream->size() : frozen.size();
+        dialog().timeout(options_.timeouts.get_data_transfer(size));
+        trace_payload("DATA", size);
         bool at_bol = true;
-        char prev = 0;
-        for (std::size_t i = 0; i < mime.size(); ++i)
-        {
-            const char c = raw[i];
-            const std::size_t need = (at_bol && c == '.') ? 2u : 1u;
-            if (!block.empty() && block.size() + need > frozen_write_block)
+        bool previous_cr = false;
+        std::size_t transferred = 0;
+        std::string escaped;
+        auto write_block = [&](std::string_view bytes) -> awaitable<result_void> {
+            escaped.clear();
+            for (const char ch : bytes)
             {
-                const std::string_view view(block);
-                auto wr = co_await dialog().write_raw_view_r(view);
-                if (!wr)
-                    co_return submission{};
-                block.clear();
+                if (at_bol && ch == '.')
+                    escaped.push_back('.');
+                escaped.push_back(ch);
+                at_bol = previous_cr && ch == '\n';
+                previous_cr = ch == '\r';
             }
-            if (at_bol && c == '.')
-                block.push_back('.');
-            block.push_back(c);
-            at_bol = (prev == '\r' && c == '\n');
-            prev = c;
-        }
-        if (!block.empty())
-        {
-            const std::string_view view(block);
-            auto wr = co_await dialog().write_raw_view_r(view);
-            if (!wr)
-                co_return submission{};
-            block.clear();
-        }
-
-        constexpr std::string_view terminator = ".\r\n";
-        auto term = co_await dialog().write_raw_view_r(terminator);
-        if (!term)
-            co_return submission{};
-
-        rep_res = co_await read_reply_impl("DATA");
-        if (!rep_res)
-        {
-            data_unresolved_ = true;
-            submission out;
-            out.state = submission_state::unknown;
-            co_return out;
-        }
-        co_return classify_frozen(std::move(*rep_res));
-    }
-
-    awaitable<mailxx::result<reply>> send_streaming_impl(const envelope& env, const mailxx::message& msg)
-    {
-        if (auto gate = ensure_data_permitted(); !gate)
-            co_return mailxx::fail<reply>(std::move(gate).error());
-        if (!has_greeting())
-            co_return fail<reply>(errc::smtp_invalid_state, "Send requires a greeting.", state_detail("SEND"));
-        if (!has_helo_or_ehlo())
-            co_return fail<reply>(errc::smtp_invalid_state, "Send requires EHLO/HELO.", state_detail("SEND"));
-
-        std::string mail_from = env.mail_from;
-        if (mail_from.empty())
-        {
-            const auto sender = msg.sender();
-            if (!sender.address.empty())
-                mail_from = sender.address;
-            else
-            {
-                const auto from = msg.from();
-                if (!from.addresses.empty())
-                    mail_from = from.addresses.front().address;
-            }
-        }
-        if (mail_from.empty())
-            co_return fail<reply>(errc::smtp_invalid_state, "Mail sender is missing.", command_detail("MAIL FROM"));
-        {
-            auto check = validate_no_crlf_or_nul(mail_from, "mail_from");
-            if (!check)
-                co_return mailxx::fail<reply>(std::move(check).error());
-        }
-
-        std::vector<std::string> recipients = env.rcpt_to;
-        if (recipients.empty())
-            recipients = collect_recipients(msg);
-        recipients = dedup(recipients);
-        if (recipients.empty())
-            co_return fail<reply>(errc::smtp_invalid_state, "No recipients.", command_detail("RCPT TO"));
-
-        // First pass: count size and detect 8-bit/CRLF ending with dot-stuffing applied.
-        smtp_dot_stuffing_sink counting_sink;
-        message_format_options_t fmt_opts;
-        fmt_opts.dot_escape = false; // Dot-stuffing is handled here.
-        fmt_opts.add_bcc_header = false;
-        auto fmt_res = msg.format_to(counting_sink, fmt_opts);
-        if (!fmt_res)
-            co_return mailxx::fail<reply>(std::move(fmt_res).error());
-        counting_sink.finalize();
-        const bool ends_with_crlf = counting_sink.ends_with_crlf();
-        mail_data_info info;
-        info.size = counting_sink.size() + (ends_with_crlf ? 3u : 5u);
-        info.has_8bit = counting_sink.has_8bit();
-        info.needs_utf8 = contains_utf8(mail_from);
-        if (!info.needs_utf8)
-        {
-            for (const auto& rcpt : recipients)
-            {
-                if (contains_utf8(rcpt))
-                {
-                    info.needs_utf8 = true;
-                    break;
-                }
-            }
-        }
-
-        std::string cmd;
-        mailxx::detail::append_sv(cmd, "MAIL FROM: ");
-        mailxx::detail::append_angle_addr(cmd, mail_from);
-        append_mail_extensions(cmd, info);
-        auto rep_res = co_await command_impl(cmd);
-        if (!rep_res)
-            co_return rep_res;
-        reply rep = std::move(*rep_res);
-        if (!rep.is_positive_completion())
-            co_return smtp_fail<reply>(command_kind::mail_from, rep, cmd);
-
-        for (const auto& rcpt : recipients)
-        {
-            auto check = validate_no_crlf_or_nul(rcpt, "rcpt_to");
-            if (!check)
-                co_return mailxx::fail<reply>(std::move(check).error());
-            cmd.clear();
-            mailxx::detail::append_sv(cmd, "RCPT TO: ");
-            mailxx::detail::append_angle_addr(cmd, rcpt);
-            rep_res = co_await command_impl(cmd);
-            if (!rep_res)
-                co_return rep_res;
-            rep = std::move(*rep_res);
-            if (!rep.is_positive_completion())
-                co_return smtp_fail<reply>(command_kind::rcpt_to, rep, cmd);
-        }
-
-        rep_res = co_await command_impl("DATA");
-        if (!rep_res)
-            co_return rep_res;
-        rep = std::move(*rep_res);
-        if (!rep.is_positive_intermediate())
-            co_return smtp_fail<reply>(command_kind::data_cmd, rep, "DATA");
-
-        // Second pass: stream the message body through a blocking queue.
-        streaming_queue queue;
-        smtp_dot_stuffing_sink streaming_sink(8192, &queue);
-        std::thread producer([&, fmt_opts] {
-            auto res = msg.format_to(streaming_sink, fmt_opts);
-            if (!res)
-            {
-                queue.set_error(res.error().message);
-                return;
-            }
-            streaming_sink.finalize();
-            queue.set_done();
-        });
-
-        std::string chunk;
-        while (queue.pop(chunk))
-        {
-            trace_payload("DATA", chunk.size());
-            auto write_res = co_await dialog().write_raw_r(std::move(chunk));
-            if (!write_res)
-            {
-                queue.set_done();
-                producer.join();
-                co_return mailxx::fail<reply>(std::move(write_res).error());
-            }
-        }
-        queue.set_done();
-        if (producer.joinable())
-            producer.join();
-        if (queue.has_error())
-            co_return fail<reply>(errc::smtp_invalid_state, "mime format error", queue.error_msg());
-
-        std::string terminator = ends_with_crlf ? ".\r\n" : "\r\n.\r\n";
-        const std::string_view terminator_view(terminator);
-        auto write_res = co_await dialog().write_raw_view_r(terminator_view);
-        if (!write_res)
-            co_return mailxx::fail<reply>(std::move(write_res).error());
-
-        rep_res = co_await read_reply_impl("DATA");
-        if (!rep_res)
-            co_return rep_res;
-        rep = std::move(*rep_res);
-        if (!rep.is_positive_completion())
-            co_return smtp_fail<reply>(command_kind::data_body, rep, "DATA");
-
-        co_return rep;
-    }
-
-    /**
-     * Send with DSN (RFC 3461) parameters.
-     */
-    awaitable<mailxx::result<reply>> send_dsn_impl(const mailxx::message& msg, const envelope_dsn& env)
-    {
-        if (auto gate = ensure_data_permitted(); !gate)
-            co_return mailxx::fail<reply>(std::move(gate).error());
-        if (!has_greeting())
-            co_return fail<reply>(errc::smtp_invalid_state, "Send requires a greeting.", state_detail("SEND"));
-        if (!has_helo_or_ehlo())
-            co_return fail<reply>(errc::smtp_invalid_state, "Send requires EHLO/HELO.", state_detail("SEND"));
-
-        // Check DSN support if DSN options are active
-        const bool dsn_active = env.dsn.ret != dsn_ret::none 
-                             || env.dsn.notify != dsn_notify::none
-                             || !env.dsn.envid.empty();
-        
-        if (dsn_active && !supports_dsn())
-            co_return fail<reply>(errc::smtp_bad_reply,
-                "DSN requested but not supported by server.", command_detail("MAIL FROM"));
-
-        std::string mail_from = env.mail_from;
-        if (mail_from.empty())
-        {
-            const auto sender = msg.sender();
-            if (!sender.address.empty())
-                mail_from = sender.address;
-            else
-            {
-                const auto from = msg.from();
-                if (!from.addresses.empty())
-                    mail_from = from.addresses.front().address;
-            }
-        }
-        if (mail_from.empty())
-            co_return fail<reply>(errc::smtp_invalid_state, "Mail sender is missing.", command_detail("MAIL FROM"));
-        {
-            auto check = validate_no_crlf_or_nul(mail_from, "mail_from");
-            if (!check)
-                co_return mailxx::fail<reply>(std::move(check).error());
-        }
-
-        std::vector<std::string> recipients = env.rcpt_to;
-        if (recipients.empty())
-            recipients = collect_recipients(msg);
-        recipients = dedup(recipients);
-        if (recipients.empty())
-            co_return fail<reply>(errc::smtp_invalid_state, "No recipients.", command_detail("RCPT TO"));
-
-        auto info_res = prepare_mail_data(msg, mail_from, recipients);
-        if (!info_res)
-            co_return mailxx::fail<reply>(std::move(info_res).error());
-        mail_data_info info = std::move(*info_res);
-
-        // Build MAIL FROM with DSN parameters
-        std::string cmd;
-        mailxx::detail::append_sv(cmd, "MAIL FROM: ");
-        mailxx::detail::append_angle_addr(cmd, mail_from);
-        append_mail_extensions(cmd, info);
-        
-        if (dsn_active)
-        {
-            // RET parameter
-            if (env.dsn.ret == dsn_ret::full)
-                cmd += " RET=FULL";
-            else if (env.dsn.ret == dsn_ret::hdrs)
-                cmd += " RET=HDRS";
-            
-            // ENVID parameter
-            if (!env.dsn.envid.empty())
-            {
-                auto check = validate_no_crlf_or_nul(env.dsn.envid, "dsn.envid");
-                if (!check)
-                    co_return mailxx::fail<reply>(std::move(check).error());
-                cmd += " ENVID=";
-                cmd += env.dsn.envid;
-            }
-        }
-
-        auto rep_res = co_await command_impl(cmd);
-        if (!rep_res)
-            co_return rep_res;
-        reply rep = std::move(*rep_res);
-        if (!rep.is_positive_completion())
-            co_return smtp_fail<reply>(command_kind::mail_from, rep, cmd);
-
-        // Build NOTIFY string once
-        std::string notify_str;
-        if (dsn_active && env.dsn.notify != dsn_notify::none)
-        {
-            if ((env.dsn.notify & dsn_notify::never) != dsn_notify::none)
-            {
-                notify_str = " NOTIFY=NEVER";
-            }
-            else
-            {
-                std::vector<std::string_view> parts;
-                if ((env.dsn.notify & dsn_notify::success) != dsn_notify::none)
-                    parts.push_back("SUCCESS");
-                if ((env.dsn.notify & dsn_notify::failure) != dsn_notify::none)
-                    parts.push_back("FAILURE");
-                if ((env.dsn.notify & dsn_notify::delay) != dsn_notify::none)
-                    parts.push_back("DELAY");
-                
-                if (!parts.empty())
-                {
-                    notify_str = " NOTIFY=";
-                    for (size_t i = 0; i < parts.size(); ++i)
-                    {
-                        if (i > 0) notify_str += ',';
-                        notify_str += parts[i];
-                    }
-                }
-            }
-        }
-
-        // ORCPT base (same for all recipients unless per-recipient is needed)
-        std::string orcpt_suffix;
-        if (dsn_active && !env.dsn.orcpt.empty())
-        {
-            auto check = validate_no_crlf_or_nul(env.dsn.orcpt, "dsn.orcpt");
-            if (!check)
-                co_return mailxx::fail<reply>(std::move(check).error());
-            orcpt_suffix = " ORCPT=rfc822;";
-            orcpt_suffix += env.dsn.orcpt;
-        }
-
-        for (const auto& rcpt : recipients)
-        {
-            auto check = validate_no_crlf_or_nul(rcpt, "rcpt_to");
-            if (!check)
-                co_return mailxx::fail<reply>(std::move(check).error());
-            cmd.clear();
-            mailxx::detail::append_sv(cmd, "RCPT TO: ");
-            mailxx::detail::append_angle_addr(cmd, rcpt);
-            
-            if (dsn_active)
-            {
-                cmd += notify_str;
-                // Use recipient as ORCPT if not explicitly set
-                if (orcpt_suffix.empty() && env.dsn.notify != dsn_notify::none)
-                {
-                    cmd += " ORCPT=rfc822;";
-                    cmd += rcpt;
-                }
-                else
-                {
-                    cmd += orcpt_suffix;
-                }
-            }
-            
-            rep_res = co_await command_impl(cmd);
-            if (!rep_res)
-                co_return rep_res;
-            rep = std::move(*rep_res);
-            if (!rep.is_positive_completion())
-                co_return smtp_fail<reply>(command_kind::rcpt_to, rep, cmd);
-        }
-
-        rep_res = co_await command_impl("DATA");
-        if (!rep_res)
-            co_return rep_res;
-        rep = std::move(*rep_res);
-        if (!rep.is_positive_intermediate())
-            co_return smtp_fail<reply>(command_kind::data_cmd, rep, "DATA");
-
-        append_smtp_data_terminator(info.data);
-        trace_payload("DATA", info.data.size());
-        MAILXX_TRY_CO_AWAIT(dialog().write_raw_r(std::move(info.data)));
-
-        rep_res = co_await read_reply_impl("DATA");
-        if (!rep_res)
-            co_return rep_res;
-        rep = std::move(*rep_res);
-        if (!rep.is_positive_completion())
-            co_return smtp_fail<reply>(command_kind::data_body, rep, "DATA");
-
-        co_return rep;
-    }
-
-    /**
-     * Send with extended envelope (SIZE, 8BITMIME, SMTPUTF8, DSN).
-     */
-    awaitable<mailxx::result<reply>> send_ext_impl(const mailxx::message& msg, const envelope_ext& env)
-    {
-        if (auto gate = ensure_data_permitted(); !gate)
-            co_return mailxx::fail<reply>(std::move(gate).error());
-        if (!has_greeting())
-            co_return fail<reply>(errc::smtp_invalid_state, "Send requires a greeting.", state_detail("SEND"));
-        if (!has_helo_or_ehlo())
-            co_return fail<reply>(errc::smtp_invalid_state, "Send requires EHLO/HELO.", state_detail("SEND"));
-
-        // Resolve sender
-        std::string mail_from = env.mail_from;
-        if (mail_from.empty())
-        {
-            const auto sender = msg.sender();
-            if (!sender.address.empty())
-                mail_from = sender.address;
-            else
-            {
-                const auto from = msg.from();
-                if (!from.addresses.empty())
-                    mail_from = from.addresses.front().address;
-            }
-        }
-        if (mail_from.empty())
-            co_return fail<reply>(errc::smtp_invalid_state, "Mail sender is missing.", command_detail("MAIL FROM"));
-        {
-            auto check = validate_no_crlf_or_nul(mail_from, "mail_from");
-            if (!check)
-                co_return mailxx::fail<reply>(std::move(check).error());
-        }
-
-        // Resolve recipients
-        std::vector<std::string> recipients = env.rcpt_to;
-        if (recipients.empty())
-            recipients = collect_recipients(msg);
-        recipients = dedup(recipients);
-        if (recipients.empty())
-            co_return fail<reply>(errc::smtp_invalid_state, "No recipients.", command_detail("RCPT TO"));
-
-        // Format message to get size and detect content type
-        std::string data;
-        message_format_options_t opts;
-        opts.dot_escape = true;
-        opts.add_bcc_header = false;
-        auto fmt_res = msg.format(data, opts);
-        if (!fmt_res)
-            co_return mailxx::fail<reply>(std::move(fmt_res).error());
-        
-        const std::size_t msg_size = data.size() + 5;  // +5 for \r\n.\r\n
-
-        // Check SIZE limit
-        if (supports_size())
-        {
-                const auto limit = get_size_limit();
-                if (limit.exceeds(msg_size))
-                {
-                    mailxx::detail::error_detail detail;
-                    detail.add_int("size", static_cast<std::uint64_t>(msg_size));
-                    detail.add_int("limit", static_cast<std::uint64_t>(limit.max_size));
-                    append_peer_detail(detail);
-                    co_return fail<reply>(errc::smtp_invalid_state, "Message exceeds server size limit.", detail.str());
-                }
-            }
-
-        // Detect if message contains 8-bit content
-        const bool has_8bit = contains_8bit(data);
-        
-        // Detect if envelope needs UTF-8
-        const bool needs_utf8 = env.smtputf8 || contains_utf8(mail_from) || 
-            std::any_of(recipients.begin(), recipients.end(), 
-                [this](const std::string& r) { return contains_utf8(r); });
-
-        // Validate extension requirements
-        if (has_8bit && env.body == body_type::bit8 && !supports_8bitmime())
-            co_return fail<reply>(errc::smtp_bad_reply,
-                "8BITMIME required but not supported by server.", command_detail("MAIL FROM"));
-        
-        if (needs_utf8 && !supports_smtputf8())
-            co_return fail<reply>(errc::smtp_bad_reply,
-                "SMTPUTF8 required but not supported by server.", command_detail("MAIL FROM"));
-
-        // Build MAIL FROM command with extensions
-        std::string cmd;
-        mailxx::detail::append_sv(cmd, "MAIL FROM: ");
-        mailxx::detail::append_angle_addr(cmd, mail_from);
-
-        // SIZE parameter (RFC 1870)
-        if (supports_size())
-        {
-            const std::size_t declared_size = env.size > 0 ? env.size : msg_size;
-            cmd += " SIZE=";
-            cmd += std::to_string(declared_size);
-        }
-
-        // BODY parameter (RFC 6152 - 8BITMIME)
-        if (supports_8bitmime())
-        {
-            body_type effective_body = env.body;
-            if (effective_body == body_type::auto_detect)
-                effective_body = has_8bit ? body_type::bit8 : body_type::bit7;
-            
-            if (effective_body == body_type::bit8)
-                cmd += " BODY=8BITMIME";
-            else
-                cmd += " BODY=7BIT";
-        }
-
-        // SMTPUTF8 parameter (RFC 6531)
-        if (needs_utf8 && supports_smtputf8())
-        {
-            cmd += " SMTPUTF8";
-        }
-
-        // DSN parameters (RFC 3461)
-        if (env.dsn.enabled())
-        {
-            if (!supports_dsn())
-                co_return fail<reply>(errc::smtp_bad_reply,
-                    "DSN requested but not supported by server.", command_detail("MAIL FROM"));
-            
-            if (env.dsn.ret != dsn_ret::none)
-            {
-                cmd += " RET=";
-                cmd += env.dsn.ret_string();
-            }
-            
-            if (!env.dsn.envid.empty())
-            {
-                auto check = validate_no_crlf_or_nul(env.dsn.envid, "dsn.envid");
-                if (!check)
-                    co_return mailxx::fail<reply>(std::move(check).error());
-                cmd += " ENVID=";
-                cmd += env.dsn.envid;
-            }
-        }
-
-        auto rep_res = co_await command_impl(cmd);
-        if (!rep_res)
-            co_return rep_res;
-        reply rep = std::move(*rep_res);
-        if (!rep.is_positive_completion())
-            co_return smtp_fail<reply>(command_kind::mail_from, rep, cmd);
-
-        // Build DSN NOTIFY/ORCPT strings
-        std::string notify_str;
-        std::string orcpt_suffix;
-        
-        if (env.dsn.enabled() && env.dsn.notify != dsn_notify::none)
-        {
-            notify_str = " NOTIFY=" + env.dsn.notify_string();
-        }
-        
-        if (env.dsn.enabled() && !env.dsn.orcpt.empty())
-        {
-            auto check = validate_no_crlf_or_nul(env.dsn.orcpt, "dsn.orcpt");
-            if (!check)
-                co_return mailxx::fail<reply>(std::move(check).error());
-            orcpt_suffix = " ORCPT=rfc822;";
-            orcpt_suffix += env.dsn.orcpt;
-        }
-
-        // RCPT TO commands
-        for (const auto& rcpt : recipients)
-        {
-            auto check = validate_no_crlf_or_nul(rcpt, "rcpt_to");
-            if (!check)
-                co_return mailxx::fail<reply>(std::move(check).error());
-            cmd.clear();
-            mailxx::detail::append_sv(cmd, "RCPT TO: ");
-            mailxx::detail::append_angle_addr(cmd, rcpt);
-            
-            // Add DSN parameters
-            if (env.dsn.enabled())
-            {
-                cmd += notify_str;
-                if (orcpt_suffix.empty() && env.dsn.notify != dsn_notify::none)
-                {
-                    cmd += " ORCPT=rfc822;";
-                    cmd += rcpt;
-                }
-                else if (!orcpt_suffix.empty())
-                {
-                    cmd += orcpt_suffix;
-                }
-            }
-            
-            rep_res = co_await command_impl(cmd);
-            if (!rep_res)
-                co_return rep_res;
-            rep = std::move(*rep_res);
-            if (!rep.is_positive_completion())
-                co_return smtp_fail<reply>(command_kind::rcpt_to, rep, cmd);
-        }
-
-        rep_res = co_await command_impl("DATA");
-        if (!rep_res)
-            co_return rep_res;
-        rep = std::move(*rep_res);
-        if (!rep.is_positive_intermediate())
-            co_return smtp_fail<reply>(command_kind::data_cmd, rep, "DATA");
-
-        data += "\r\n.\r\n";
-        trace_payload("DATA", data.size());
-        MAILXX_TRY_CO_AWAIT(dialog().write_raw_r(std::move(data)));
-
-        rep_res = co_await read_reply_impl("DATA");
-        if (!rep_res)
-            co_return rep_res;
-        rep = std::move(*rep_res);
-        if (!rep.is_positive_completion())
-            co_return smtp_fail<reply>(command_kind::data_body, rep, "DATA");
-
-        co_return rep;
-    }
-
-    awaitable<mailxx::result<reply>> send_with_progress_impl(
-        const mailxx::message& msg, 
-        const envelope& env,
-        progress_callback_t progress)
-    {
-        if (auto gate = ensure_data_permitted(); !gate)
-            co_return mailxx::fail<reply>(std::move(gate).error());
-        if (!has_greeting())
-            co_return fail<reply>(errc::smtp_invalid_state, "Send requires a greeting.", state_detail("SEND"));
-        if (!has_helo_or_ehlo())
-            co_return fail<reply>(errc::smtp_invalid_state, "Send requires EHLO/HELO.", state_detail("SEND"));
-
-        std::string mail_from = env.mail_from;
-        if (mail_from.empty())
-        {
-            const auto sender = msg.sender();
-            if (!sender.address.empty())
-                mail_from = sender.address;
-            else
-            {
-                const auto from = msg.from();
-                if (!from.addresses.empty())
-                    mail_from = from.addresses.front().address;
-            }
-        }
-        if (mail_from.empty())
-            co_return fail<reply>(errc::smtp_invalid_state, "Mail sender is missing.", command_detail("MAIL FROM"));
-        {
-            auto check = validate_no_crlf_or_nul(mail_from, "mail_from");
-            if (!check)
-                co_return mailxx::fail<reply>(std::move(check).error());
-        }
-
-        std::vector<std::string> recipients = env.rcpt_to;
-        if (recipients.empty())
-            recipients = collect_recipients(msg);
-        recipients = dedup(recipients);
-        if (recipients.empty())
-            co_return fail<reply>(errc::smtp_invalid_state, "No recipients.", command_detail("RCPT TO"));
-
-        auto info_res = prepare_mail_data(msg, mail_from, recipients);
-        if (!info_res)
-            co_return mailxx::fail<reply>(std::move(info_res).error());
-        mail_data_info info = std::move(*info_res);
-
-        std::string cmd;
-        mailxx::detail::append_sv(cmd, "MAIL FROM: ");
-        mailxx::detail::append_angle_addr(cmd, mail_from);
-        append_mail_extensions(cmd, info);
-        auto rep_res = co_await command_impl(cmd);
-        if (!rep_res)
-            co_return rep_res;
-        reply rep = std::move(*rep_res);
-        if (!rep.is_positive_completion())
-            co_return smtp_fail<reply>(command_kind::mail_from, rep, cmd);
-
-        for (const auto& rcpt : recipients)
-        {
-            auto check = validate_no_crlf_or_nul(rcpt, "rcpt_to");
-            if (!check)
-                co_return mailxx::fail<reply>(std::move(check).error());
-            cmd.clear();
-            mailxx::detail::append_sv(cmd, "RCPT TO: ");
-            mailxx::detail::append_angle_addr(cmd, rcpt);
-            rep_res = co_await command_impl(cmd);
-            if (!rep_res)
-                co_return rep_res;
-            rep = std::move(*rep_res);
-            if (!rep.is_positive_completion())
-                co_return smtp_fail<reply>(command_kind::rcpt_to, rep, cmd);
-        }
-
-        rep_res = co_await command_impl("DATA");
-        if (!rep_res)
-            co_return rep_res;
-        rep = std::move(*rep_res);
-        if (!rep.is_positive_intermediate())
-            co_return smtp_fail<reply>(command_kind::data_cmd, rep, "DATA");
-
-        append_smtp_data_terminator(info.data);
-        trace_payload("DATA", info.data.size());
-
-        // Send data with progress tracking
-        const size_t chunk_size = 8192;
-        uint64_t bytes_sent = 0;
-        const uint64_t total = info.data.size();
-
-        for (size_t offset = 0; offset < info.data.size(); offset += chunk_size)
-        {
-            size_t len = std::min(chunk_size, info.data.size() - offset);
-            const std::string_view chunk_view(info.data.data() + offset, len);
-            MAILXX_TRY_CO_AWAIT(dialog().write_raw_view_r(chunk_view));
-            
-            bytes_sent += len;
-            
+            const std::string_view view(escaped);
+            MAILXX_TRY_CO_AWAIT(dialog().write_raw_view_r(view));
+            transferred += bytes.size();
             if (progress)
+                progress(progress_info_t{transferred, size, true});
+            co_return ok();
+        };
+
+        if (stream)
+        {
+            MAILXX_TRY_CO_AWAIT(stream->write_to(write_block));
+        }
+        else
+        {
+            while (!frozen.empty())
             {
-                progress_info_t info;
-                info.bytes_transferred = bytes_sent;
-                info.total_bytes = total;
-                info.is_upload = true;
-                progress(info);
+                auto block = frozen.substr(0, frozen_write_block);
+                MAILXX_TRY_CO_AWAIT(write_block(block));
+                frozen.remove_prefix(block.size());
             }
         }
-
-        rep_res = co_await read_reply_impl("DATA");
-        if (!rep_res)
-            co_return rep_res;
-        rep = std::move(*rep_res);
-        if (!rep.is_positive_completion())
-            co_return smtp_fail<reply>(command_kind::data_body, rep, "DATA");
-
-        co_return rep;
+        const std::string_view terminator = at_bol ? ".\r\n" : "\r\n.\r\n";
+        begin_commit(report);
+        MAILXX_TRY_CO_AWAIT(dialog().write_raw_view_r(terminator));
+        co_return co_await final_reply(report, "DATA");
     }
 
-    /**
-     * PIPELINING implementation (RFC 2920).
-     * Sends MAIL FROM and all RCPT TO in one batch, then reads all responses.
-     */
-    awaitable<mailxx::result<reply>> send_pipelined_impl(const mailxx::message& msg, const envelope& env)
+    awaitable<result_void> run_transaction(submission& report, const message* msg, envelope_ext& env,
+        const submission_options& opts, std::string_view frozen)
     {
-        if (auto gate = ensure_data_permitted(); !gate)
-            co_return mailxx::fail<reply>(std::move(gate).error());
-        if (!has_greeting())
-            co_return fail<reply>(errc::smtp_invalid_state, "Send requires a greeting.", state_detail("SEND"));
-        if (!has_helo_or_ehlo())
-            co_return fail<reply>(errc::smtp_invalid_state, "Send requires EHLO/HELO.", state_detail("SEND"));
-
-        std::string mail_from = env.mail_from;
-        if (mail_from.empty())
+        MAILXX_CO_TRY_VOID(check_envelope(env, msg));
+        mailxx::detail::message_stream stream;
+        if (msg)
+            MAILXX_TRY_CO_AWAIT(stream.prepare(*msg));
+        std::string mail;
+        MAILXX_CO_TRY_ASSIGN(mail, mail_command(env, msg ? stream.size() : frozen.size(),
+            msg ? stream.has_8bit() : contains_8bit(frozen)));
+        // Discard a session with outstanding replies or an unfinished body.
+        // This also covers cancellation and exceptions in a progress callback.
+        struct transaction_guard
         {
-            const auto sender = msg.sender();
-            if (!sender.address.empty())
-                mail_from = sender.address;
-            else
+            client& owner;
+            const submission& report;
+            ~transaction_guard()
             {
-                const auto from = msg.from();
-                if (!from.addresses.empty())
-                    mail_from = from.addresses.front().address;
+                if (report.server.status == 421 ||
+                    (report.state != submission_state::accepted && report.state != submission_state::rejected))
+                    owner.disconnect();
             }
-        }
-        if (mail_from.empty())
-            co_return fail<reply>(errc::smtp_invalid_state, "Mail sender is missing.", command_detail("MAIL FROM"));
-        {
-            auto check = validate_no_crlf_or_nul(mail_from, "mail_from");
-            if (!check)
-                co_return mailxx::fail<reply>(std::move(check).error());
-        }
-
-        std::vector<std::string> recipients = env.rcpt_to;
-        if (recipients.empty())
-            recipients = collect_recipients(msg);
-        recipients = dedup(recipients);
-        if (recipients.empty())
-            co_return fail<reply>(errc::smtp_invalid_state, "No recipients.", command_detail("RCPT TO"));
-
-        auto info_res = prepare_mail_data(msg, mail_from, recipients);
-        if (!info_res)
-            co_return mailxx::fail<reply>(std::move(info_res).error());
-        mail_data_info info = std::move(*info_res);
-
-        // ========== PIPELINING: Send all commands first ==========
-        
-        // Send MAIL FROM
-        std::string cmd;
-        mailxx::detail::append_sv(cmd, "MAIL FROM: ");
-        mailxx::detail::append_angle_addr(cmd, mail_from);
-        append_mail_extensions(cmd, info);
-        std::string mail_command = cmd;
-        std::string_view cmd_view(cmd);
-        MAILXX_TRY_CO_AWAIT(dialog().write_line_view_r(cmd_view));
-
-        // Send all RCPT TO commands without waiting for responses
-        std::vector<std::string> rcpt_commands;
-        rcpt_commands.reserve(recipients.size());
-        for (const auto& rcpt : recipients)
-        {
-            auto check = validate_no_crlf_or_nul(rcpt, "rcpt_to");
-            if (!check)
-                co_return mailxx::fail<reply>(std::move(check).error());
-            cmd.clear();
-            mailxx::detail::append_sv(cmd, "RCPT TO: ");
-            mailxx::detail::append_angle_addr(cmd, rcpt);
-            rcpt_commands.push_back(cmd);
-            std::string_view cmd_view(cmd);
-            MAILXX_TRY_CO_AWAIT(dialog().write_line_view_r(cmd_view));
-        }
-
-        // ========== PIPELINING: Now read all responses ==========
-        
-        // Read MAIL FROM response
-        auto rep_res = co_await read_reply_impl(mail_command);
-        if (!rep_res)
-            co_return rep_res;
-        reply rep = std::move(*rep_res);
-        if (!rep.is_positive_completion())
-            co_return smtp_fail<reply>(command_kind::mail_from, rep, mail_command);
-
-        // Read all RCPT TO responses
-        std::vector<std::string> accepted_recipients;
-        std::vector<std::pair<std::string, reply>> rejected_recipients;
-        
-        for (std::size_t i = 0; i < rcpt_commands.size(); ++i)
-        {
-            rep_res = co_await read_reply_impl(rcpt_commands[i]);
-            if (!rep_res)
-                co_return rep_res;
-            rep = std::move(*rep_res);
-            if (rep.is_positive_completion())
-            {
-                accepted_recipients.push_back(recipients[i]);
-            }
-            else
-            {
-                rejected_recipients.emplace_back(rcpt_commands[i], rep);
-            }
-        }
-
-        // If all recipients rejected, fail
-        if (accepted_recipients.empty())
-        {
-            if (!rejected_recipients.empty())
-            {
-                const auto& rejected = rejected_recipients.front();
-                co_return smtp_fail<reply>(command_kind::rcpt_to, rejected.second, rejected.first);
-            }
-            co_return fail<reply>(errc::smtp_rejected_recipient,
-                std::string(smtp_reply_message(command_kind::rcpt_to)),
-                command_detail("RCPT TO"));
-        }
-
-        // Send DATA command (must wait for this response before sending data)
-        rep_res = co_await command_impl("DATA");
-        if (!rep_res)
-            co_return rep_res;
-        rep = std::move(*rep_res);
-        if (!rep.is_positive_intermediate())
-            co_return smtp_fail<reply>(command_kind::data_cmd, rep, "DATA");
-
-        // Format and send message body
-        append_smtp_data_terminator(info.data);
-        trace_payload("DATA", info.data.size());
-        MAILXX_TRY_CO_AWAIT(dialog().write_raw_r(std::move(info.data)));
-
-        rep_res = co_await read_reply_impl("DATA");
-        if (!rep_res)
-            co_return rep_res;
-        rep = std::move(*rep_res);
-        if (!rep.is_positive_completion())
-            co_return smtp_fail<reply>(command_kind::data_body, rep, "DATA");
-
-        co_return rep;
+        } guard{*this, report};
+        MAILXX_TRY_CO_AWAIT(send_envelope(report, env, mail, opts, !msg));
+        if (!msg && supports_chunking())
+            co_return co_await send_frozen_bdat(report, frozen);
+        co_return co_await send_data(report, msg ? &stream : nullptr, frozen, opts.progress);
     }
 
     void arm_smtp_command(std::string_view line)
@@ -2939,6 +1842,8 @@ private:
     std::optional<dialog_type> dialog_;
     std::string remote_host_;
     std::string server_name_;
+    net::tls_mode active_tls_mode_ = net::tls_mode::none;
+    std::string active_sni_;
     std::string saved_host_;      ///< For auto-reconnection
     std::string saved_service_;   ///< For auto-reconnection
     capabilities capabilities_;

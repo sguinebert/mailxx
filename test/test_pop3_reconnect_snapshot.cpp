@@ -22,7 +22,7 @@ copy at https://opensource.org/licenses/MIT.
 
 BOOST_AUTO_TEST_CASE(pop3_snapshot_after_auth)
 {
-    boost::asio::io_context io_ctx;
+    mailxx::asio::io_context io_ctx;
     mailxx::pop3::options opts;
     opts.store_credentials_for_reconnect = true;
 
