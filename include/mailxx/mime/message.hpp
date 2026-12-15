@@ -1513,8 +1513,10 @@ result<std::string> inline message::format_header(bool add_bcc_header) const
         MAILXX_TRY_ASSIGN(subject_str, format_subject());
         header += std::string(SUBJECT_HEADER) + HEADER_SEPARATOR_STR + subject_str;
     }
-    // End the header section even if the optional Subject field is absent.
-    header += codec::END_OF_LINE;
+    // Keep the existing header-only form. A body always needs a separator,
+    // including multipart messages that omit the optional Subject field.
+    if (!subject_.buffer.empty() || !content_.empty() || !parts_.empty())
+        header += codec::END_OF_LINE;
 
     return ok(std::move(header));
 }
