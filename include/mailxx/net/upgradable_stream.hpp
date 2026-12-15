@@ -630,7 +630,7 @@ private:
 
     static bool sha256_spki(X509* cert, std::string& hex, std::string& base64)
     {
-        X509_PUBKEY* pubkey = X509_get_X509_PUBKEY(cert);
+        auto* pubkey = X509_get_X509_PUBKEY(cert);
         if (pubkey == nullptr)
             return false;
         const int len = i2d_X509_PUBKEY(pubkey, nullptr);
@@ -638,7 +638,8 @@ private:
             return false;
         std::vector<unsigned char> der(static_cast<std::size_t>(len));
         unsigned char* ptr = der.data();
-        i2d_X509_PUBKEY(pubkey, &ptr);
+        if (i2d_X509_PUBKEY(pubkey, &ptr) != len)
+            return false;
         return sha256_fingerprints(der.data(), der.size(), hex, base64);
     }
 
