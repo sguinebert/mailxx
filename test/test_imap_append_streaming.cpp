@@ -157,6 +157,9 @@ BOOST_AUTO_TEST_CASE(append_streaming_wait_continuation)
             auto resp = co_await cli.append_streaming("INBOX", msg);
             BOOST_REQUIRE(resp);
             BOOST_CHECK(resp->st == mailxx::imap::status::ok);
+            BOOST_REQUIRE_EQUAL(resp->continuation.size(), 1u);
+            BOOST_CHECK_EQUAL(resp->continuation.front(), "+ go");
+            BOOST_CHECK_EQUAL(resp->text, "append completed");
         }, asio::use_future);
 
     client_ctx.run();

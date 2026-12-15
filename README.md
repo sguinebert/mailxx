@@ -46,6 +46,7 @@ cmake --install build --prefix "$HOME/.local"
 - Boost 1.81+ with Boost.Regex and Boost.Asio. Define `MAILXX_USE_STANDALONE_ASIO` and provide standalone Asio headers to switch the networking backend.
 - OpenSSL and threads. Zlib enables IMAP compression when available at configure time.
 - On Linux install pkg-config and liburing development headers. The CMake target enables Asio's io_uring backend for file transfers. The running kernel must allow io_uring for these transfers.
+- On macOS the CI build uses Homebrew GCC. With Asio builds that lack native file support, use in-memory attachments. SMTP submission and IMAP APPEND return `errc::file_io_unavailable` for file paths.
 
 ### Compose and send
 

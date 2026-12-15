@@ -2396,8 +2396,7 @@ private:
             resp.continuation.push_back(line);
             if (resp.st == status::unknown && resp.text.empty())
             {
-                std::string_view rest = ltrim(line.substr(1));
-                resp.text.assign(rest.begin(), rest.end());
+                resp.text.assign(ltrim(std::string_view(line).substr(1)));
             }
             return;
         }

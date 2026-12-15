@@ -8,7 +8,7 @@
 #include <mailxx/net/upgradable_stream.hpp>
 
 #define BOOST_TEST_MODULE test_dialog_write_raw_api
-#include <boost/test/included/unit_test.hpp>
+#include <boost/test/unit_test.hpp>
 
 namespace
 {
